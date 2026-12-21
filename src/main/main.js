@@ -1706,11 +1706,11 @@ async function downloadAndExtractBinaries() {
     } else if (error.message.includes('ENOTFOUND') || error.message.includes('getaddrinfo')) {
       errorMsg = 'Нет доступа к серверу — проверьте интернет-соединение';
     } else if (error.message.includes('EBUSY') || error.code === 'EBUSY') {
-      errorMsg = 'Файл драйвера WinDivert занят. Отключите обход (кнопка «Стоп»), закройте другие приложения обхода блокировок и антивирус, затем повторите';
+      errorMsg = 'Файл драйвера WinDivert занят. Отключите обход (кнопка «Стоп»), закройте другие приложения обхода блокировок, затем повторите';
     } else if (error.message.includes('EPERM') || error.message.includes('EACCES')) {
       errorMsg = 'Нет прав для записи файлов — запустите от администратора';
     } else if (error.message.includes('Cannot write')) {
-      errorMsg = 'Файл заблокирован — закройте антивирус и попробуйте снова';
+      errorMsg = 'Файл заблокирован. Проверьте журнал защиты Windows и целостность установки.';
     } else if (error.message.includes('not found')) {
       errorMsg = 'Бинарник не найден в архиве';
     }
@@ -2567,7 +2567,7 @@ async function runProxyStartAttempt() {
       try { fs.unlinkSync(finalBinaryPath); } catch(e) {}
       const dlResult = await downloadAndExtractBinaries();
       if (!dlResult.success) {
-        lastError = 'Не удалось скачать WinDivert. Добавьте папку приложения в исключения антивируса.';
+        lastError = 'Не удалось скачать WinDivert. Проверьте соединение и целостность установки.';
         lastErrorCode = 'WINDIVERT_MISSING';
         sendLog({ type: 'error', message: lastError });
         strategyProgress = null;
