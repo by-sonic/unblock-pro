@@ -5,9 +5,69 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { isIP } = require('node:net');
+const { lookup, Resolver } = require('node:dns/promises');
 
-const CLEAN_DNS = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4'];
+const FALLBACK_DNS = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4'];
+const PROBE_HOSTS = ['www.youtube.com', 'redirector.googlevideo.com', 'discord.com', 'cdn.discordapp.com'];
 const LOCALHOST = '127.0.0.1';
+
+function resolverFor(server) {
+  const resolver = new Resolver({ timeout: 1000, tries: 1 });
+  resolver.setServers([server]);
+  return resolver;
+}
+
+// An ISP may return NXDOMAIN on the way to a public resolver, even while
+// macOS resolves the same name successfully (#89). Only consider a change
+// after repeated negative system answers. A timeout isn't sufficient evidence.
+async function selectFallbackDns({ systemLookup = lookup, resolver = resolverFor, timeoutMs = 3500 } = {}) {
+  let expired = false;
+  async function unavailable(host) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (expired) return false;
+      try {
+        await systemLookup(host);
+        return false;
+      } catch (error) {
+        if (error.code !== 'ENOTFOUND' && error.code !== 'ENODATA') return false;
+      }
+    }
+    return true;
+  }
+
+  async function usable(server) {
+    try {
+      const client = resolver(server);
+      // Two rounds to catch intermittent negative replies. Require every
+      // service, so fixing Discord doesn't break a working YouTube or vice versa.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (expired) return false;
+        const replies = await Promise.all(PROBE_HOSTS.map((host) => client.resolve4(host)));
+        if (replies.some((addresses) => !addresses.length)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function check() {
+    const missing = await Promise.all(PROBE_HOSTS.map(unavailable));
+    if (expired || !missing.some(Boolean)) return null;
+    const valid = await Promise.all(FALLBACK_DNS.map(usable));
+    return FALLBACK_DNS.filter((_, index) => valid[index]);
+  }
+
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => { expired = true; resolve(null); }, timeoutMs);
+  });
+  try {
+    return await Promise.race([check(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function networkSetup(...args) {
   return execFileSync('/usr/sbin/networksetup', args, {
@@ -114,9 +174,10 @@ function createMacNetworkSettings(snapshotPath, run = networkSetup) {
     return location;
   }
 
-  function apply(services, kind, port) {
+  function apply(services, kind, port, { servers = FALLBACK_DNS, automaticOnly = false } = {}) {
     const result = { applied: 0, changed: 0 };
     if (!services.length) return result;
+    if (kind === 'dns' && (!servers.length || !servers.every((ip) => FALLBACK_DNS.includes(ip)))) return result;
     const desiredProxy = { enabled: true, server: LOCALHOST, port, authenticated: false };
     let entries;
     let location;
@@ -130,18 +191,19 @@ function createMacNetworkSettings(snapshotPath, run = networkSetup) {
       try {
         if (entries.some((entry) => entry.kind === kind && entry.location === location && entry.service === service)) continue;
         const before = kind === 'dns' ? readDns(run, service) : readProxy(run, service);
+        if (kind === 'dns' && automaticOnly && before.length) continue;
         if (kind === 'proxy' && before.authenticated) continue;
-        const unchanged = kind === 'dns' ? sameDns(before, CLEAN_DNS) : sameProxy(before, desiredProxy);
+        const unchanged = kind === 'dns' ? sameDns(before, servers) : sameProxy(before, desiredProxy);
         if (!unchanged) {
           const entry = kind === 'dns'
-            ? { kind, location, service, before, after: CLEAN_DNS }
+            ? { kind, location, service, before, after: servers }
             : { kind, location, service, before, port };
           // Write the original values before changing any system preferences.
           save([...entries, entry]);
           entries.push(entry);
           if (kind === 'dns') {
-            run('-setdnsservers', service, ...CLEAN_DNS);
-            if (!sameDns(readDns(run, service), CLEAN_DNS)) continue;
+            run('-setdnsservers', service, ...servers);
+            if (!sameDns(readDns(run, service), servers)) continue;
           } else {
             setProxyEndpoint(run, service, desiredProxy);
             if (!sameProxy(readProxy(run, service), desiredProxy)) continue;
@@ -226,11 +288,11 @@ function createMacNetworkSettings(snapshotPath, run = networkSetup) {
   }
 
   return {
-    setDns: (services) => apply(services, 'dns'),
+    setDns: (services, options) => apply(services, 'dns', undefined, options),
     setProxy: (services, port) => apply(services, 'proxy', port),
     restore,
     hasPending: () => fs.existsSync(snapshotPath)
   };
 }
 
-module.exports = { createMacNetworkSettings, listNetworkServices, networkSetup };
+module.exports = { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns };

@@ -21,16 +21,20 @@ const SERVICE_LABELS = Object.freeze({
   discord: 'Discord'
 });
 
-function buildOutcome(passedByService = {}) {
+function buildOutcome(passedByService = {}, media) {
   const services = {};
   for (const service of SERVICES) services[service] = passedByService[service] === true;
 
   const passed = SERVICES.filter((service) => services[service]);
-  const level = passed.length === SERVICES.length
+  // A reachable web page is still useful as a fallback. Do not commit or
+  // remember it as verified when we couldn't discover the media server.
+  const level = passed.length === SERVICES.length && media !== 'unknown'
     ? 'full'
     : (passed.length > 0 ? 'partial' : 'none');
 
-  return { services, passed, level };
+  const result = { services, passed, level };
+  if (media) result.media = media;
+  return result;
 }
 
 // While the sweep still has strategies to try, only a full result is worth
@@ -42,10 +46,12 @@ function isAcceptable(outcome, acceptPartial = false) {
   return acceptPartial && outcome.level === 'partial';
 }
 
-// More services wins. On a tie the incumbent keeps its place, so the earliest
-// candidate — which is the higher-ranked strategy — is the one retried.
+// A site without a verified media server is worth less than one verified
+// service. Prefer the earliest strategy among candidates of equal quality.
 function pickBetterOutcome(current, candidate) {
-  const score = (o) => (o && o.level !== 'none' ? o.passed.length : -1);
+  const score = (o) => (o && o.level !== 'none'
+    ? o.passed.length - (o.media === 'unknown' ? 0.5 : 0)
+    : -1);
   return score(candidate) > score(current) ? candidate : current;
 }
 
@@ -56,6 +62,10 @@ function listServices(names) {
 function describeOutcome(outcome) {
   if (outcome && outcome.targetUrl) return outcome.services.target ? 'выбранный сайт доступен; YouTube и Discord не проверялись' : 'выбранный сайт недоступен';
   if (!outcome || outcome.level === 'none') return 'ничего не работает';
+  if (outcome.media && outcome.services.youtube) {
+    const video = outcome.media === 'reachable' ? 'видеосервер доступен' : 'видеосервер не проверен';
+    return `YouTube открывается, ${video}. Discord ${outcome.services.discord ? 'доступен' : 'не прошёл проверку'}`;
+  }
   if (outcome.level === 'full') return `${listServices(outcome.passed)} работают`;
 
   const failed = SERVICES.filter((service) => !outcome.services[service]);

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { createMacNetworkSettings } = require('../src/main/mac-network-settings');
+const { createMacNetworkSettings, selectFallbackDns } = require('../src/main/mac-network-settings');
 
 const cleanDns = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4'];
 
@@ -53,6 +53,66 @@ function fakeNetwork(t, services = {}) {
 
   return { journal, state, open: () => createMacNetworkSettings(journal, run) };
 }
+
+function noRecord() {
+  throw Object.assign(new Error('negative answer'), { code: 'ENOTFOUND' });
+}
+
+test('working system DNS, transient negatives and timeouts never trigger a public DNS lookup', async () => {
+  let attempts = 0;
+  for (const systemLookup of [
+    async () => ({ address: '192.0.2.1' }),
+    async (host) => {
+      if (host === 'www.youtube.com' && attempts++ === 0) noRecord();
+      return { address: '192.0.2.1' };
+    },
+    async () => { throw Object.assign(new Error('timeout'), { code: 'EAI_AGAIN' }); },
+    () => new Promise(() => {})
+  ]) {
+    let publicCalls = 0;
+    const resolver = () => { publicCalls++; };
+    assert.equal(await selectFallbackDns({ systemLookup, resolver, timeoutMs: 40 }), null);
+    assert.equal(publicCalls, 0);
+  }
+  assert.equal(attempts, 2);
+});
+
+test('a public resolver must answer every service twice, including when only Discord fails locally', async () => {
+  const systemLookup = async (host) => host === 'discord.com' ? noRecord() : { address: '192.0.2.1' };
+  const resolver = (server) => {
+    let youtubeCalls = 0;
+    return {
+      async resolve4(host) {
+        if (host === 'www.youtube.com') {
+          if (server === '1.1.1.1' && ++youtubeCalls === 2) noRecord();
+          if (server === '8.8.8.8') return [];
+        }
+        if (host === 'redirector.googlevideo.com' && server === '1.0.0.1') noRecord();
+        return ['192.0.2.1'];
+      }
+    };
+  };
+  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver }), ['8.8.4.4']);
+  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver: () => ({ resolve4: noRecord }) }), []);
+});
+
+test('fallback DNS skips manual settings and restores the exact subset applied to DHCP services', (t) => {
+  const wifi = service(['192.0.2.53']);
+  const ethernet = service();
+  const { state, open } = fakeNetwork(t, { 'Wi-Fi': wifi, Ethernet: ethernet });
+  const settings = open();
+  const services = ['Wi-Fi', 'Ethernet'];
+  settings.setDns(services, { servers: [], automaticOnly: true });
+  assert.deepEqual(state.calls, []);
+  assert.equal(settings.hasPending(), false);
+  const servers = ['8.8.4.4'];
+  assert.deepEqual(settings.setDns(services, { servers, automaticOnly: true }), { applied: 1, changed: 1 });
+  assert.deepEqual(ethernet.dns, servers);
+  assert.deepEqual(open().restore(), { ok: true });
+  assert.deepEqual(ethernet.dns, []);
+  assert.deepEqual(wifi.dns, ['192.0.2.53']);
+  assert.ok(state.calls.every(([command, name]) => command !== '-setdnsservers' || name !== 'Wi-Fi'));
+});
 
 test('cleanup with no journal does not read or alter any system settings', (t) => {
   const { state, open } = fakeNetwork(t, { 'Wi-Fi': service(['9.9.9.9']) });
