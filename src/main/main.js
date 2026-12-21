@@ -1488,15 +1488,6 @@ async function downloadAndExtractBinaries() {
   const tempDir = path.join(app.getPath('temp'), 'unblock-pro-temp');
   
   try {
-    // On Windows, try to add Defender exclusion so WinDivert driver isn't deleted
-    if (process.platform === 'win32') {
-      try {
-        execSync(`powershell -command "Add-MpPreference -ExclusionPath '${platformDir}'" `, { stdio: 'pipe' });
-      } catch (e) {
-        // May fail without admin — non-critical
-      }
-    }
-    
     // Clean up any leftover temp files from previous attempts (fixes EPERM on Windows)
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (e) {}
     
@@ -2584,7 +2575,7 @@ async function runProxyStartAttempt() {
         return { success: false, error: lastError };
       }
       if (!fs.existsSync(driverFile)) {
-        lastError = 'WinDivert64.sys удалён антивирусом. Добавьте папку в исключения Windows Defender:\n' + binDirectory;
+        lastError = 'Не удалось найти WinDivert64.sys. Проверьте целостность установки.';
         lastErrorCode = 'WINDIVERT_BLOCKED';
         sendLog({ type: 'error', message: lastError });
         strategyProgress = null;
