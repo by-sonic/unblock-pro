@@ -15,6 +15,10 @@ const autostartToggle = document.getElementById('autostartToggle');
 const autoconnectToggle = document.getElementById('autoconnectToggle');
 const autoupdateToggle = document.getElementById('autoupdateToggle');
 const strategySelect = document.getElementById('strategySelect');
+const engineSetting = document.getElementById('engineSetting');
+const engineSelect = document.getElementById('engineSelect');
+const engineHint = document.getElementById('engineHint');
+const engineMessage = document.getElementById('engineMessage');
 const targetUrl = document.getElementById('targetUrl');
 const saveTargetBtn = document.getElementById('saveTargetBtn');
 const targetMessage = document.getElementById('targetMessage');
@@ -87,6 +91,11 @@ const excludeAddBtn = document.getElementById('excludeAddBtn');
 let isConnected = false;
 let isConnecting = false;
 let isDownloading = false;
+let engineId = 'v1';
+let engineReady = false;
+let statusReady = false;
+let switchingEngine = false;
+let isBeta = false;
 let timerInterval = null;
 let connectedSinceTime = null;
 let logsOpen = false;
@@ -128,7 +137,6 @@ async function init() {
     await Promise.race([
       Promise.all([
         loadSystemInfo(),
-        loadStrategies(),
         loadStatus(),
         loadSettings(),
         loadLogs(),
@@ -144,10 +152,12 @@ async function init() {
   if (typeof window.api === 'undefined') return;
   window.api.onStatus(handleStatusUpdate);
   window.api.onDownloadProgress(handleDownloadProgress);
-  window.api.onUpdateStatus(handleUpdateStatus);
-  window.api.onUpdateDownloadProgress(handleUpdateDownloadProgress);
+  if (!isBeta) {
+    window.api.onUpdateStatus(handleUpdateStatus);
+    window.api.onUpdateDownloadProgress(handleUpdateDownloadProgress);
+    updateBtn?.addEventListener('click', handleUpdateBtnClick);
+  }
   window.api.onLogEntry(handleLogEntry);
-  updateBtn?.addEventListener('click', handleUpdateBtnClick);
 }
 
 function setupEventListeners() {
@@ -170,6 +180,7 @@ function setupEventListeners() {
   });
   
   // Strategy selector
+  engineSelect.addEventListener('change', changeEngine);
   strategySelect.addEventListener('change', async () => {
     await window.api.setSelectedStrategy(strategySelect.value);
   });
@@ -256,6 +267,20 @@ async function loadSystemInfo() {
     };
     
     platformBadge.textContent = platformNames[info.platform] || info.platform;
+    isBeta = info.beta === true;
+    document.getElementById('betaBadge').hidden = !isBeta;
+    document.getElementById('betaUpdateNote').hidden = !isBeta;
+    for (const element of document.querySelectorAll('[data-stable-only]')) element.hidden = isBeta;
+    engineSetting.hidden = !isBeta || info.platform !== 'win32';
+    document.getElementById('betaHelp').hidden = !isBeta;
+    if (isBeta) {
+      document.title = 'UnblockPro Бета';
+      updateBanner.style.display = 'none';
+      if (engineSetting.hidden) {
+        document.getElementById('betaHelp').textContent = 'Нажмите «Подключить», чтобы начать подбор стратегии.';
+      }
+    }
+    syncEngineControls();
     // Only tpws on macOS listens on a port; winws works inside the network stack.
     portSetting.hidden = info.platform !== 'darwin';
     
@@ -294,39 +319,77 @@ async function loadStatus() {
   }
 }
 
+function syncEngineControls() {
+  engineSelect.disabled = engineSetting.hidden || !engineReady || !statusReady || switchingEngine ||
+    isConnecting || isSearching || isConnected || isDownloading;
+  strategySelect.disabled = switchingEngine;
+  connectBtn.disabled = switchingEngine;
+}
+
+function showEngine(id) {
+  engineId = id === 'v2' ? 'v2' : 'v1';
+  engineSelect.value = engineId;
+  engineHint.textContent = engineId === 'v2' ? 'Flowseal 2.0.0 · экспериментальный' : 'Основной комплект';
+}
+
 async function loadStrategies() {
+  // Populate the options before applying the saved selection. A different
+  // engine can have a different list, including a different manual choice.
+  const [settings, names] = await Promise.all([
+    window.api.getSettings(),
+    window.api.getStrategies().catch(() => {
+      engineMessage.textContent = 'Не удалось получить список стратегий.';
+      return [];
+    })
+  ]);
+  showEngine(settings.windowsEngine);
+  strategySelect.replaceChildren(new Option('Автоподбор', 'auto'));
+  for (const name of names) {
+    if (name !== 'auto') strategySelect.add(new Option(name, name));
+  }
+  strategySelect.value = names.includes(settings.selectedStrategy) ? settings.selectedStrategy : 'auto';
+  engineReady = true;
+  syncEngineControls();
+  return settings;
+}
+
+async function changeEngine() {
+  const next = engineSelect.value;
+  if (engineSelect.disabled || next === engineId) {
+    engineSelect.value = engineId;
+    return;
+  }
+  switchingEngine = true;
+  syncEngineControls();
+  engineMessage.textContent = '';
   try {
-    const strategies = await window.api.getStrategies();
-    // Clear existing options except "Автоподбор"
-    strategySelect.innerHTML = '<option value="auto">Автоподбор</option>';
-    for (const name of strategies) {
-      const option = document.createElement('option');
-      option.value = name;
-      option.textContent = name;
-      strategySelect.appendChild(option);
-    }
+    const result = await window.api.setWindowsEngine(next);
+    if (!result.success) throw new Error(result.error || 'Не удалось сменить движок.');
+    // The main process committed the change. Even if refreshing the list
+    // fails, do not suggest that the previous engine is still selected.
+    showEngine(next);
+    hideError();
+    strategySelect.replaceChildren(new Option('Автоподбор', 'auto'));
+    await Promise.all([loadStrategies(), loadStatus()]);
   } catch (error) {
-    // silently handle — dropdown will just show "Автоподбор"
+    engineSelect.value = engineId;
+    engineMessage.textContent = error.message;
+  } finally {
+    switchingEngine = false;
+    syncEngineControls();
   }
 }
 
 async function loadSettings() {
   try {
-    const settings = await window.api.getSettings();
+    const settings = await loadStrategies();
     targetUrl.value = settings.customTargetUrl || '';
     proxyPort.value = settings.proxyPort || '';
     autostartToggle.checked = settings.autoStart || false;
     autoconnectToggle.checked = settings.autoConnect || false;
     autoupdateToggle.checked = settings.autoUpdate !== false;
-    
-    // Set strategy selector
-    if (settings.selectedStrategy && settings.selectedStrategy !== 'auto') {
-      strategySelect.value = settings.selectedStrategy;
-    } else {
-      strategySelect.value = 'auto';
-    }
   } catch (error) {
-    // silently handle
+    engineMessage.textContent = 'Не удалось загрузить настройки движка.';
   }
 }
 
@@ -342,6 +405,7 @@ async function loadLogs() {
 }
 
 function handleStatusUpdate(status) {
+  statusReady = true;
   isConnected = status.connected;
   isDownloading = status.downloading;
   isSearching = status.searching === true;
@@ -354,6 +418,7 @@ function handleStatusUpdate(status) {
   if (isConnected) {
     isConnecting = false;
   }
+  syncEngineControls();
   
   // Update status indicator
   statusIndicator.classList.remove('connected', 'connecting', 'searching', 'downloading', 'error', 'partial');
@@ -551,7 +616,8 @@ function showError(errorCode, errorMsg) {
   
   // Show retry button for recoverable errors
   const retryable = ['ALL_STRATEGIES_FAILED', 'PROCESS_CRASHED', 'DOWNLOAD_FAILED', 'NETWORK_UNAVAILABLE'];
-  retryBtn.style.display = retryable.includes(errorCode) ? 'flex' : 'none';
+  const retryAllowed = retryable.includes(errorCode) && !(isBeta && errorCode === 'DOWNLOAD_FAILED');
+  retryBtn.style.display = retryAllowed ? 'flex' : 'none';
 }
 
 function showDisconnectReason(reason) {
@@ -629,6 +695,7 @@ function handleDownloadProgress(progress) {
 // ============= Connect/Disconnect =============
 
 async function handleConnectClick() {
+  if (switchingEngine) return;
   if (isSearching) {
     connectBtn.querySelector('.btn-text').textContent = 'Отмена...';
     await window.api.stopProxy();
@@ -645,8 +712,13 @@ async function handleConnectClick() {
     }
   } else {
     // Connect
-    if (!await saveCustomTarget()) return;
     isConnecting = true;
+    syncEngineControls();
+    if (!await saveCustomTarget()) {
+      isConnecting = false;
+      syncEngineControls();
+      return;
+    }
     hideError();
     statusIndicator.classList.remove('error');
     statusIndicator.classList.add('connecting');
@@ -664,6 +736,7 @@ async function handleConnectClick() {
       showError(null, `Ошибка подключения: ${error.message}`);
     } finally {
       isConnecting = false;
+      syncEngineControls();
       // Sync UI with actual backend state after connect attempt
       await loadStatus();
     }

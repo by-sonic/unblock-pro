@@ -26,36 +26,12 @@
   Pop $0
 !macroend
 
-; Repair for installs left unreadable by 2.0.24/2.0.25 (#79). It has to run
-; before the old version is uninstalled: electron-builder copies and runs the
-; old uninstaller from the install folder, and that file is unreadable too.
-; Resetting to the inherited Program Files ACL is enough to get through; the
-; ACL above is pinned again once the new files are in place. The owner is
-; Administrators, so the elevated installer may rewrite the DACL even though
-; it cannot read the files. Only an existing UnblockPro folder is touched.
-
+; The Windows x64 beta has its own install directory and no legacy installs
+; to repair. Reject an override or stale registry entry pointing elsewhere
+; before NSIS removes the old version or changes permissions.
 !macro customInit
-  ${if} $INSTDIR != ""
-    ${if} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-    ${orIf} ${FileExists} "$INSTDIR\resources\app.asar"
-      nsExec::ExecToLog 'icacls "$INSTDIR" /reset /T /C /Q'
-      Pop $0
-    ${endIf}
+  ${if} $INSTDIR != "$PROGRAMFILES64\UnblockPro Beta"
+    SetErrorLevel 1
+    Abort
   ${endIf}
-!macroend
-
-; Uninstall-time cleanup.
-;
-; The app writes a block of pinned Discord voice addresses into the hosts file.
-; hosts wins over DNS, so a block left behind keeps breaking Discord after the
-; app is gone - including under a VPN. The running app removes it on disconnect;
-; this covers the case where it never got the chance.
-;
-; The uninstaller already runs elevated (oneClick + perMachine), so no extra
-; prompt appears. Failures are ignored on purpose: a hosts file we could not
-; clean must not block the uninstall.
-
-!macro customUnInstall
-  nsExec::ExecToLog 'powershell -ExecutionPolicy Bypass -NoProfile -File "$INSTDIR\resources\uninstall-clean-hosts.ps1"'
-  Pop $0
 !macroend

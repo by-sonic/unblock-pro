@@ -2,7 +2,7 @@
 
 // Run with: npx electron scripts/renderer-smoke.js
 // Tests real Chromium layout and renderer event handling without loading main.js.
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -15,6 +15,84 @@ const tick = async (win) => {
   await win.webContents.executeJavaScript('document.body.getBoundingClientRect().height');
 };
 let win;
+let beta = false;
+let engine = 'v1';
+let rejectSwitch = false;
+ipcMain.handle('fixture-config', () => ({
+  beta, platform: beta ? 'win32' : 'darwin', version: beta ? '2.1.0-beta' : 'test',
+  windowsEngine: beta ? engine : undefined, selectedStrategy: 'Test ' + engine,
+  binaryExists: engine === 'v1', customTargetUrl: ''
+}));
+ipcMain.handle('fixture-engine', (_event, id) => {
+  if (rejectSwitch) return { success: false, error: 'Не удалось сохранить настройки' };
+  engine = id;
+  return { success: true };
+});
+
+async function checkWindowsBeta() {
+  beta = true;
+  const load = async () => {
+    await win.loadFile(path.join(__dirname, '../src/renderer/index.html'));
+    await tick(win);
+  };
+  const inspect = () => win.webContents.executeJavaScript(`(() => {
+    const get = id => document.getElementById(id);
+    const visible = id => get(id).checkVisibility();
+    return {
+      beta: visible('betaBadge') && visible('betaUpdateNote') && visible('betaHelp') &&
+        get('betaBadge').textContent === 'Бета' && document.title.includes('Бета') &&
+        get('versionText').textContent === 'v2.1.0-beta',
+      stableControls: ['autostartToggle', 'autoconnectToggle', 'autoupdateToggle', 'updateBanner',
+        'updateHostsBtn', 'cleanHostsBtn', 'clearDiscordCacheBtn'].some(visible),
+      visible: visible('engineSelect'), disabled: get('engineSelect').disabled,
+      engine: get('engineSelect').value, strategy: get('strategySelect').value,
+      message: get('engineMessage').textContent,
+      ready: get('binaryStatus').classList.contains('ready'),
+      horizontal: get('engineSetting').scrollWidth > get('engineSetting').clientWidth
+    };
+  })()`);
+  const choose = async (id) => {
+    await win.webContents.executeJavaScript(`(() => {
+      const select = document.getElementById('engineSelect');
+      select.value = ${JSON.stringify(id)};
+      select.dispatchEvent(new Event('change'));
+    })()`);
+    await tick(win);
+  };
+  win.setContentSize(380, 600);
+  await load();
+  win.webContents.send('fixture-update', { status: 'available', version: '99.0.0' });
+  await tick(win);
+  const first = await inspect();
+  assert.deepEqual(first, {
+    beta: true, stableControls: false, visible: true, disabled: false, engine: 'v1',
+    strategy: 'Test v1', message: '', ready: true, horizontal: false
+  });
+  win.webContents.send('fixture-status', { connected: false, binaryExists: false, errorCode: 'DOWNLOAD_FAILED' });
+  await tick(win);
+  assert.equal(await win.webContents.executeJavaScript("document.getElementById('retryBtn').checkVisibility()"), false);
+  await choose('v2');
+  const second = { ...first, engine: 'v2', strategy: 'Test v2', ready: false };
+  assert.deepEqual(await inspect(), second);
+  assert.equal(await win.webContents.executeJavaScript("document.getElementById('errorCard').checkVisibility()"), false);
+  await load();
+  assert.deepEqual(await inspect(), second);
+  for (const flag of ['connected', 'searching', 'downloading']) {
+    win.webContents.send('fixture-status', { [flag]: true, binaryExists: false });
+    await tick(win);
+    assert.equal((await inspect()).disabled, true, flag);
+  }
+  win.webContents.send('fixture-status', { connected: false, binaryExists: false });
+  await tick(win);
+  rejectSwitch = true;
+  await choose('v1');
+  assert.deepEqual(await inspect(), { ...second, message: 'Не удалось сохранить настройки' });
+  rejectSwitch = false;
+  await choose('v1');
+  assert.deepEqual(await inspect(), first);
+  return { first, second };
+}
+
 app.whenReady().then(async () => {
   if (process.platform === 'win32') {
     const { systemPowerShellPath } = require('../src/main/windows-protected-runtime');
@@ -37,6 +115,10 @@ app.whenReady().then(async () => {
   await tick(win);
   assert.equal(win.webContents.getZoomFactor(), 1);
   assert.equal(await win.webContents.executeJavaScript('document.querySelector("#platformBadge").textContent'), 'macOS');
+  assert.equal(await win.webContents.executeJavaScript(
+    "document.querySelector('#engineSelect').checkVisibility() || document.querySelector('#betaBadge').checkVisibility()"), false);
+  assert.equal(await win.webContents.executeJavaScript(
+    "Array.from(document.querySelectorAll('[data-stable-only]')).every(element => element.checkVisibility())"), true);
 
   for (const height of [560, 600, 680, 900]) {
     win.setContentSize(420, height);
@@ -119,9 +201,10 @@ app.whenReady().then(async () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     return document.getElementById('logsCopyLabel').textContent;
   })()`), 'Скопировано');
+  const engines = await checkWindowsBeta();
   assert.deepEqual(errors, []);
   fs.mkdirSync(path.join(__dirname, '../temp'), { recursive: true });
-  fs.writeFileSync(path.join(__dirname, '../temp/renderer-smoke.json'), JSON.stringify({ electron: process.versions.electron, measurements, partial, unknownMedia, targetState, saved, errors }, null, 2));
+  fs.writeFileSync(path.join(__dirname, '../temp/renderer-smoke.json'), JSON.stringify({ electron: process.versions.electron, measurements, partial, unknownMedia, targetState, saved, engines, errors }, null, 2));
   console.log(JSON.stringify({ ok: true, electron: process.versions.electron, layouts: measurements.length, partial, errors }));
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

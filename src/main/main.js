@@ -78,8 +78,8 @@ const {
 
 dns.setDefaultResultOrder('ipv4first');
 const ipv4Lookup = (host, opts, cb) => dns.lookup(host, { family: 4 }, cb);
-const { autoUpdater } = require('electron-updater');
-const { resolveUpdateMode } = require('./update-mode');
+const { engineId, switchEngine, enginePath, buildV2Strategies, hostLists, engineEnvironment } = require('./windows-engine');
+const { verifyFlowseal2 } = require('./flowseal2-bundle');
 
 let mainWindow;
 let tray;
@@ -128,6 +128,12 @@ const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
 // ============= SETTINGS =============
 
+// A separate profile and instance lock keep stable and beta preferences apart.
+if (process.platform === 'win32') {
+  const profile = path.join(app.getPath('appData'), 'UnblockPro Beta');
+  fs.mkdirSync(profile, { recursive: true });
+  app.setPath('userData', profile);
+}
 const settingsPath = path.join(app.getPath('userData'), 'settings.json');
 
 function loadSettings() {
@@ -139,18 +145,14 @@ function loadSettings() {
   return { autoStart: false, autoConnect: false, selectedStrategy: 'auto', lastWorkingStrategy: null, autoUpdate: true };
 }
 
+// Freeze the installed runtime choice until the next explicit (idle) change.
+// Re-reading a mutable settings file between checking and launching is unsafe.
+let windowsEngine = engineId(loadSettings());
+
 function saveSettings(settings) {
   try {
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
   } catch (e) {}
-}
-
-function applyAutoStart(enabled) {
-  if (isDev) return; // Don't set login items in dev mode
-  app.setLoginItemSettings({
-    openAtLogin: enabled,
-    openAsHidden: true
-  });
 }
 
 // The macOS runtime is compiled from a pinned zapret commit — see
@@ -204,8 +206,7 @@ function getBinaryPath() {
     if (isMachOBinaryRunnable(binary)) return binary;
     return path.join(binDir, 'tpws');
   } else if (process.platform === 'win32') {
-    if (app.isPackaged) return path.join(process.resourcesPath, 'bin', 'winws.exe');
-    return path.join(binDir, 'winws.exe');
+    return enginePath(app.isPackaged ? path.join(process.resourcesPath, 'bin') : binDir, windowsEngine);
   }
   
   return null;
@@ -240,7 +241,14 @@ async function ensureWindowsRuntimeIntegrity() {
       resourcesPath: process.resourcesPath, executablePath: process.execPath,
       requiredFiles: FLOWSEAL_REQUIRED_WINDOWS_FILES
     });
-    if (protectedRuntime.ok) return protectedRuntime;
+    if (protectedRuntime.ok) {
+      // The protected runtime inspection checks the complete subtree, including
+      // nested DLLs and Lua. Then verify the pinned v2 bytes before execution.
+      if (windowsEngine === 'v2' && !verifyFlowseal2(path.join(protectedRuntime.runtimeDir, 'v2'))) {
+        return { ok: false, error: 'Не удалось проверить файлы Zapret 2. Выберите Flowseal 1.10.4 или переустановите бету.' };
+      }
+      return { ...protectedRuntime, binaryPath: enginePath(protectedRuntime.runtimeDir, windowsEngine) };
+    }
     // Installers before 2.0.24 kept whatever ACL an existing folder had, so
     // reinstalling did not help (#73); now the installer pins the ACL itself.
     // A parent outside the install folder is this PC's setting, not ours.
@@ -302,7 +310,7 @@ async function ensureWindowsRuntimeIntegrity() {
 
 // ============= HOST LISTS & PATTERN FILES =============
 
-const { HOST_LIST_GENERAL, HOST_LIST_GOOGLE, HOST_LIST_EXCLUDE } = require('./flowseal-lists');
+const originalLists = require('./flowseal-lists');
 
 // Discord-only list: apply gentler desync to Discord TLS first, syndata for the rest
 const HOST_LIST_DISCORD = [
@@ -329,6 +337,7 @@ const IPSET_EXCLUDE = [
 const IPSET_ALL = '203.0.113.113/32';
 
 function ensureHostLists() {
+  const { HOST_LIST_GENERAL, HOST_LIST_GOOGLE, HOST_LIST_EXCLUDE } = hostLists(windowsEngine, originalLists);
   hostListsDir = path.join(app.getPath('userData'), 'lists');
   fs.mkdirSync(hostListsDir, { recursive: true });
 
@@ -1258,6 +1267,7 @@ function getStrategiesForPlatform() {
     const binDir = app.isPackaged ? path.dirname(getBinaryPath()) : getResourcePath();
     const listsDir = ensureHostLists();
     if (!app.isPackaged) ensureBinPatternFiles(binDir);
+    if (windowsEngine === 'v2') return buildV2Strategies(binDir, listsDir);
     return reorderStrategies(buildWin32Strategies(binDir, listsDir));
   }
   return [];
@@ -1267,6 +1277,7 @@ function sendStatus(extra = {}) {
   if (mainWindow && mainWindow.webContents) {
     mainWindow.webContents.send('status', { 
       connected: isConnected,
+      searching: isSearching,
       outcome: currentOutcome,
       downloading: isDownloading,
       strategy: currentStrategy,
@@ -1478,6 +1489,7 @@ async function downloadFile(url, dest) {
 }
 
 async function downloadAndExtractBinaries() {
+  if (process.platform === 'win32') return { success: false, error: 'В бете движки устанавливаются только вместе с приложением.' };
   if (isDownloading) return { success: false, error: 'Already downloading' };
   
   isDownloading = true;
@@ -1500,12 +1512,7 @@ async function downloadAndExtractBinaries() {
       throw new Error(`Unsupported platform: ${process.platform}`);
     }
     
-    // Windows strategies are audited against the pinned Flowseal bundle.
-    // macOS compiles the reviewed, pinned zapret source for tpws.
-    const downloadUrl = process.platform === 'win32'
-      ? FLOWSEAL_BUNDLE_URL
-      : ZAPRET_MACOS_ARCHIVE_URL;
-    
+    const downloadUrl = ZAPRET_MACOS_ARCHIVE_URL;
     const zipPath = path.join(tempDir, 'zapret.zip');
     
     // Remove stale zip if it exists (Windows file locking)
@@ -1514,118 +1521,7 @@ async function downloadAndExtractBinaries() {
     // Download
     await downloadFile(downloadUrl, zipPath);
 
-    if (process.platform === 'win32') {
-      const archiveHash = crypto.createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex');
-      if (archiveHash !== FLOWSEAL_BUNDLE_SHA256) {
-        throw new Error(`Flowseal bundle checksum mismatch: ${archiveHash}`);
-      }
-    }
-    
-    // Extract
-    if (process.platform === 'win32') {
-      execSync(`powershell -command "Expand-Archive -Path '${zipPath}' -DestinationPath '${tempDir}' -Force"`, { stdio: 'pipe' });
-      
-      // Archive has windows-x86_64/ (WinDivert64.sys) and windows-x86/ (WinDivert32.sys).
-      // On 64-bit Windows we MUST use x86_64 — otherwise WinDivert64.sys is missing.
-      const candidates = [];
-      const findWinws = (dir) => {
-        if (!fs.existsSync(dir)) return;
-        const files = fs.readdirSync(dir);
-        for (const file of files) {
-          const fullPath = path.join(dir, file);
-          const stat = fs.statSync(fullPath);
-          if (stat.isDirectory()) findWinws(fullPath);
-          else if (file === 'winws.exe') candidates.push(fullPath);
-        }
-      };
-      findWinws(tempDir);
-      // Prefer path containing x86_64 (64-bit driver)
-      const winwsPath = candidates.find(p => path.dirname(p).toLowerCase().includes('x86_64'))
-        || candidates.find(p => path.dirname(p).toLowerCase().includes('x64'))
-        || candidates[0];
-      
-      if (winwsPath) {
-        // Release the WinDivert driver before overwriting its files. If the
-        // engine (winws.exe) is still running, WinDivert64.sys at the
-        // destination is locked and copying it throws EBUSY. Best-effort: the
-        // driver auto-unloads once winws exits, and copyFileResilient retries
-        // through the brief unload window.
-        try { execSync('taskkill /F /IM winws.exe', { stdio: 'pipe', timeout: 3000 }); } catch (e) {}
-
-        await copyFileResilient(winwsPath, path.join(platformDir, 'winws.exe'));
-
-        // Copy ALL required files from the same directory as winws.exe:
-        // - WinDivert driver files (WinDivert.dll, WinDivert64.sys, WinDivert32.sys)
-        // - Cygwin runtime DLLs (cygwin1.dll, cygstdc++-6.dll, cyggcc_s-seh-1.dll, etc.)
-        const winwsDir = path.dirname(winwsPath);
-        const dirFiles = fs.readdirSync(winwsDir);
-
-        for (const file of dirFiles) {
-          if (file === 'winws.exe') continue; // already copied
-          const src = path.join(winwsDir, file);
-          const stat = fs.statSync(src);
-          if (stat.isFile()) {
-            // Resilient against the WinDivert-driver-locked case: the pinned
-            // bundle's destination files are byte-identical, so a locked-but-
-            // identical WinDivert64.sys is skipped instead of failing.
-            await copyFileResilient(src, path.join(platformDir, file));
-          }
-        }
-        
-        // Unblock all files — Windows marks downloaded files with Zone.Identifier ADS
-        // which prevents kernel drivers (WinDivert64.sys) from loading
-        try {
-          execSync(`powershell -command "Get-ChildItem -Path '${platformDir}' | Unblock-File"`, { stdio: 'pipe' });
-        } catch (e) {
-          // Non-critical: unblock may fail if not needed
-        }
-        
-        // Verify WinDivert files were copied
-        const driverExists = fs.existsSync(path.join(platformDir, 'WinDivert64.sys'));
-        const dllExists = fs.existsSync(path.join(platformDir, 'WinDivert.dll'));
-        if (!driverExists || !dllExists) {
-          sendLog({ type: 'warning', message: `WinDivert файлы: driver=${driverExists}, dll=${dllExists}` });
-        }
-        
-        // Extract .bin pattern files from zapret archive (files/fake/ directory)
-        const extractBinPatterns = (dir) => {
-          if (!fs.existsSync(dir)) return;
-          const items = fs.readdirSync(dir);
-          for (const item of items) {
-            const fullPath = path.join(dir, item);
-            const stat = fs.statSync(fullPath);
-            if (stat.isDirectory()) {
-              // Look inside 'fake' or 'files' subdirectories
-              if (item === 'fake' || item === 'files') extractBinPatterns(fullPath);
-            } else if (item.endsWith('.bin')) {
-              const destFile = path.join(platformDir, item);
-              if (!fs.existsSync(destFile)) {
-                try { fs.copyFileSync(fullPath, destFile); } catch(e) {}
-              }
-            }
-          }
-        };
-        extractBinPatterns(tempDir);
-        
-        // Generate any missing pattern files
-        ensureBinPatternFiles(platformDir);
-
-        const missingFiles = FLOWSEAL_REQUIRED_WINDOWS_FILES.filter(
-          (file) => !fs.existsSync(path.join(platformDir, file))
-        );
-        if (missingFiles.length > 0) {
-          throw new Error(`Flowseal bundle is incomplete: ${missingFiles.join(', ')}`);
-        }
-        fs.writeFileSync(
-          path.join(platformDir, FLOWSEAL_BUNDLE_MARKER),
-          `${FLOWSEAL_BUNDLE_VERSION}\n`,
-          'utf8'
-        );
-      } else {
-        throw new Error('winws.exe not found in archive');
-      }
-      
-    } else if (process.platform === 'darwin') {
+    if (process.platform === 'darwin') {
       execSync(`unzip -o "${zipPath}" -d "${tempDir}"`, { stdio: 'pipe' });
       
       // The pinned archive expands to zapret-<commit>/. Requiring the commit in
@@ -2037,184 +1933,14 @@ function isRunningAsAdmin() {
   }
 }
 
-function startWinwsMonitor() {
-  stopWinwsMonitor();
-  winwsMonitorInterval = setInterval(() => {
-    try {
-      const output = execSync('tasklist /FI "IMAGENAME eq winws.exe" /NH', { encoding: 'utf8', stdio: 'pipe' });
-      if (!output.includes('winws.exe')) {
-        stopWinwsMonitor();
-        if (isConnected) {
-          isConnected = false;
-          const prevStrategy = currentStrategy;
-          currentStrategy = null;
-          currentOutcome = null;
-          connectedSince = null;
-          disconnectReason = 'PROCESS_CRASHED';
-          lastError = 'Процесс обхода завершился неожиданно';
-          lastErrorCode = 'PROCESS_CRASHED';
-          sendLog({ type: 'error', message: `Стратегия ${prevStrategy} прекратила работу` });
-          void handleConnectedProcessExit(lastError);
-        }
-      }
-    } catch (e) {}
-  }, 5000);
-}
-
-function stopWinwsMonitor() {
-  if (winwsMonitorInterval) {
-    clearInterval(winwsMonitorInterval);
-    winwsMonitorInterval = null;
-  }
-}
-
-// PowerShell script to test Discord gateway WebSocket handshake (used by elevated batch)
-const PS_TEST_GATEWAY_WS = [
-  '$hostname = "gateway.discord.gg"; $port = 443; $timeoutMs = 12000',
-  'try {',
-  '  $tcp = New-Object System.Net.Sockets.TcpClient',
-  '  $ar = $tcp.BeginConnect($hostname, $port, $null, $null)',
-  '  if (-not $ar.AsyncWaitHandle.WaitOne($timeoutMs)) { $tcp.Close(); exit 1 }',
-  '  $tcp.EndConnect($ar)',
-  '  $stream = $tcp.GetStream()',
-  '  $ssl = New-Object System.Net.Security.SslStream($stream, $false, { $true })',
-  '  $ssl.ReadTimeout = $timeoutMs; $ssl.WriteTimeout = $timeoutMs',
-  '  $ssl.AuthenticateAsClient($hostname)',
-  '  $key = [Convert]::ToBase64String((1..16 | ForEach-Object { Get-Random -Maximum 256 -Minimum 0 }) -as [byte[]])',
-  "  $req = \"GET /?v=10&encoding=json HTTP/1.1`r`nHost: $hostname`r`nUpgrade: websocket`r`nConnection: Upgrade`r`nSec-WebSocket-Key: $key`r`nSec-WebSocket-Version: 13`r`n`r`n\"",
-  '  $buf = [System.Text.Encoding]::UTF8.GetBytes($req)',
-  '  $ssl.Write($buf, 0, $buf.Length)',
-  '  $readBuf = New-Object byte[] 512',
-  '  $read = $ssl.Read($readBuf, 0, 512)',
-  '  $ssl.Close(); $tcp.Close()',
-  '  $resp = [System.Text.Encoding]::UTF8.GetString($readBuf, 0, $read)',
-  '  if ($resp -match "101") { exit 0 }',
-  '} catch {}',
-  'exit 1'
-].join('\r\n');
-
-async function startProxyWindowsElevated(finalBinaryPath, strategies, totalStrategies, firstIsPreferred = false) {
-  const binDirectory = path.dirname(finalBinaryPath);
-  const tempDir = app.getPath('temp');
-  const resultFile = path.join(tempDir, 'unblock-result.txt');
-  const progressFile = path.join(tempDir, 'unblock-progress.txt');
-  const batchFile = path.join(tempDir, 'unblock-test.bat');
-  const wsTestScript = path.join(tempDir, 'unblock-test-ws.ps1');
-  const probeScript = path.join(tempDir, 'unblock-test-probe.ps1');
-  const cancelFile = path.join(tempDir, `unblock-cancel-${process.pid}.txt`);
-  try { fs.unlinkSync(cancelFile); } catch (e) {}
-  elevatedCancelFile = cancelFile;
-
-  // Clean old temp files
-  try { fs.unlinkSync(resultFile); } catch(e) {}
-  try { fs.unlinkSync(progressFile); } catch(e) {}
-  try { fs.unlinkSync(wsTestScript); } catch(e) {}
-  try { fs.unlinkSync(probeScript); } catch(e) {}
-  fs.writeFileSync(wsTestScript, PS_TEST_GATEWAY_WS, 'utf8');
-  // ASCII-only by construction, so no BOM is needed for PowerShell 5.1 to parse it.
-  fs.writeFileSync(probeScript, buildPowerShellProbeScript(), 'ascii');
-
-  const hostsUpdateScript = path.join(tempDir, 'unblock-pro-update-hosts.ps1');
-
-  // Generated in windows-batch.js so the control flow is testable without a UAC
-  // prompt — it now has to decide per service and retry a partial candidate.
-  const bat = buildStrategySweepBatch({
-    strategies,
-    binaryPath: finalBinaryPath,
-    binDirectory,
-    resultFile,
-    progressFile,
-    hostsUpdateScript,
-    probeScript,
-    wsTestScript,
-    totalStrategies,
-    firstIsPreferred,
-    targetUrl: activeTargetUrl,
-    cancelFile
-  });
-
-  fs.writeFileSync(batchFile, bat, { encoding: 'utf8' });
-
-  // Poll progress file to update UI
-  let lastProgress = '';
-  const progressInterval = setInterval(() => {
-    try {
-      const content = fs.readFileSync(progressFile, 'utf8').trim();
-      if (content && content !== lastProgress) {
-        lastProgress = content;
-        const match = content.match(/^(\d+)\/(\d+):(.+)$/);
-        if (match) {
-          const current = parseInt(match[1]);
-          const total = parseInt(match[2]);
-          const name = match[3];
-          strategyProgress = { current, total, name };
-          sendStatus({ searching: true });
-          sendLog({ type: 'info', message: `[${current}/${total}] Тестирование: ${name}` });
-        }
-      }
-    } catch (e) {}
-  }, 1500);
-
-  sendLog({ type: 'info', message: 'Запуск с повышением прав (UAC)...' });
-
-  // Run elevated batch — single UAC dialog for all strategies
-  const result = await new Promise((resolve) => {
-    sudo.exec(`"${batchFile}"`, { name: 'UnblockPro' }, (error) => {
-      clearInterval(progressInterval);
-
-      // Permission denied?
-      if (error && error.message && (
-        error.message.includes('canceled') ||
-        error.message.includes('cancelled') ||
-        error.message.includes('User did not grant')
-      )) {
-        resolve({ success: false, error: 'Требуются права администратора для обхода DPI', errorCode: 'PERMISSION_DENIED' });
-        return;
-      }
-
-      // Read result file
-      try {
-        const parsed = parseSweepResult(fs.readFileSync(resultFile, 'utf8'));
-        if (parsed.found) {
-          resolve({ success: true, strategy: parsed.strategy, outcome: parsed.target ? buildTargetOutcome(activeTargetUrl, true) : buildOutcome(parsed.services, parsed.services.youtube ? 'unknown' : undefined) });
-        } else {
-          resolve({ success: false, error: 'Ни одна стратегия не сработала', errorCode: 'ALL_STRATEGIES_FAILED' });
-        }
-      } catch (e) {
-        resolve({ success: false, error: error ? error.message : 'Не удалось прочитать результат', errorCode: 'READ_ERROR' });
-      }
-    });
-  });
-
-  // Cleanup temp files
-  try { fs.unlinkSync(batchFile); } catch(e) {}
-  try { fs.unlinkSync(progressFile); } catch(e) {}
-  try { fs.unlinkSync(resultFile); } catch(e) {}
-  try { fs.unlinkSync(probeScript); } catch(e) {}
-  try { fs.unlinkSync(wsTestScript); } catch(e) {}
-
-  elevatedCancelFile = null;
-  try { fs.unlinkSync(cancelFile); } catch (e) {}
-  if (cancelRequested) {
-    await killStrayWinws();
-    sendStatus({ searching: false });
-    return { success: false, cancelled: true };
-  }
-
-  if (result.success) {
-    commitConnectedStrategy(result.strategy, result.outcome);
-    sendStatus({ searching: false });
-    // Monitor winws.exe since we can't track the elevated process directly
-    startWinwsMonitor();
-    return { success: true, strategy: result.strategy, outcome: result.outcome };
-  } else {
-    lastError = result.error;
-    lastErrorCode = result.errorCode || 'ALL_STRATEGIES_FAILED';
-    strategyProgress = null;
-    sendLog({ type: 'error', message: result.error });
-    sendStatus({ searching: false });
-    return { success: false, error: result.error };
-  }
+// The beta owns a direct child only. Never signal another installation's
+// processes by image name. A running stable instance is a conflict even
+// when idle, as its cleanup would otherwise interrupt the beta.
+function assertExclusiveSession() {
+  const check = 'if (Get-Process -Name UnblockPro,winws,winws2 -ErrorAction SilentlyContinue) { "busy" } else { "free" }';
+  const result = execFileSync(systemPowerShellPath(), ['-NoProfile','-NonInteractive','-Command',check],
+    { encoding: 'utf8', windowsHide: true, timeout: 10000 }).trim();
+  if (result !== 'free') throw new Error('Завершите обычную версию UnblockPro и другие экземпляры Zapret перед подключением беты.');
 }
 
 // ============= PROXY CONTROL =============
@@ -2246,34 +1972,6 @@ async function killStrayTpws() {
   try { execSync('pkill -9 -x tpws 2>/dev/null; exit 0', { stdio: 'pipe', shell: '/bin/sh' }); } catch (e) {}
 }
 
-// Windows counterpart. `taskkill` returns before the image is actually gone, and
-// WinDivert filters belonging to a not-yet-dead winws make the next strategy look
-// broken — the same false "не запустился" the macOS side had, from a different
-// cause. Wait for the process list to confirm it left.
-async function killStrayWinws(timeoutMs = 5000) {
-  if (process.platform !== 'win32') return;
-  try { execSync('taskkill /F /IM winws.exe', { stdio: 'pipe', timeout: 5000 }); } catch (e) {}
-
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    let stillRunning = false;
-    try {
-      const listed = execSync('tasklist /FI "IMAGENAME eq winws.exe" /NH', {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5000
-      }).toString();
-      stillRunning = /winws\.exe/i.test(listed);
-    } catch (e) {
-      // Cannot tell — do not spin on an unavailable tasklist.
-      return;
-    }
-    if (!stillRunning || Date.now() >= deadline) return;
-    await new Promise(resolve => setTimeout(resolve, 200));
-  }
-}
-
-// Public entry point: holds the "one search at a time" lock and always releases
-// it. The search itself lives in runProxyStartAttempt().
 // Commits a strategy the sweep accepted. Partial results are committed too, but
 // only on the retry pass and never silently: the user is told which service is
 // still blocked, and a partial is not remembered as `lastWorkingStrategy` — the
@@ -2372,6 +2070,11 @@ async function runProxyStartAttempt() {
     return { success: false, error: lastError };
   };
   sendLog({ type: 'info', message: 'Начало подключения...' });
+
+  if (process.platform === 'win32') {
+    if (!app.isPackaged) throw new Error('Для подключения установите UnblockPro Beta в Program Files.');
+    assertExclusiveSession();
+  }
 
   // Validate the installed runtime before any download, script or system write.
   if (process.platform === 'win32' && app.isPackaged) {
@@ -2523,66 +2226,10 @@ async function runProxyStartAttempt() {
     } catch (e) {}
   }
 
-  // Windows: update hosts and clear Discord cache at each connection start, then check admin
+  // Windows beta uses only the verified installation. No hosts rewrites,
+  // DNS changes, cache cleanup, downloaded programs or elevated batch fallback.
   if (process.platform === 'win32') {
-    const tempDir = app.getPath('temp');
-    if (isRunningAsAdmin()) {
-      const hostsResult = updateHostsWindowsDirect();
-      if (!hostsResult.success) sendLog({ type: 'warning', message: `Hosts не обновлён: ${hostsResult.error}` });
-      const discordBase = path.join(process.env.APPDATA || '', 'discord');
-      for (const d of ['Cache', 'Code Cache', 'GPUCache']) {
-        try {
-          const full = path.join(discordBase, d);
-          if (fs.existsSync(full)) fs.rmSync(full, { recursive: true });
-        } catch (e) {}
-      }
-      sendLog({ type: 'info', message: 'Hosts и кэш Discord обновлены' });
-    }
-    // If not running as admin, use elevated batch approach (single UAC prompt)
-    if (!isRunningAsAdmin()) {
-      await prepareHostsUpdateForBatch(tempDir);
-      sendLog({ type: 'info', message: 'Нет прав администратора — запуск через UAC...' });
-      return await startProxyWindowsElevated(finalBinaryPath, strategies, totalStrategies, firstIsPreferred);
-    }
-
-    try {
-      execSync('taskkill /F /IM winws.exe', { stdio: 'pipe' });
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      sendLog({ type: 'info', message: 'Завершён предыдущий процесс winws.exe' });
-    } catch (e) {
-      // No existing process — that's fine
-    }
-
-    // Pre-flight check: verify WinDivert driver files exist
-    const binDirectory = path.dirname(finalBinaryPath);
-    const driverFile = path.join(binDirectory, 'WinDivert64.sys');
-    const dllFile = path.join(binDirectory, 'WinDivert.dll');
-    if (!fs.existsSync(driverFile) || !fs.existsSync(dllFile)) {
-      if (app.isPackaged) {
-        lastError = 'Файлы установленного движка отсутствуют. Переустановите приложение.';
-        lastErrorCode = 'RUNTIME_INTEGRITY';
-        return { success: false, error: lastError };
-      }
-      sendLog({ type: 'warning', message: 'WinDivert файлы отсутствуют, перекачиваю бинарники...' });
-      try { fs.unlinkSync(finalBinaryPath); } catch(e) {}
-      const dlResult = await downloadAndExtractBinaries();
-      if (!dlResult.success) {
-        lastError = 'Не удалось скачать WinDivert. Проверьте соединение и целостность установки.';
-        lastErrorCode = 'WINDIVERT_MISSING';
-        sendLog({ type: 'error', message: lastError });
-        strategyProgress = null;
-        sendStatus({ searching: false });
-        return { success: false, error: lastError };
-      }
-      if (!fs.existsSync(driverFile)) {
-        lastError = 'Не удалось найти WinDivert64.sys. Проверьте целостность установки.';
-        lastErrorCode = 'WINDIVERT_BLOCKED';
-        sendLog({ type: 'error', message: lastError });
-        strategyProgress = null;
-        sendStatus({ searching: false });
-        return { success: false, error: lastError };
-      }
-    }
+    sendLog({ type: 'info', message: windowsEngine === 'v2' ? 'Zapret 2 · Flowseal 2.0.0' : 'Flowseal 1.10.4' });
   }
 
   // A strategy that fixes only one of the two services is remembered instead of
@@ -2633,8 +2280,8 @@ async function runProxyStartAttempt() {
     // later strategy look like it "failed to start".
     if (proxyProcess) {
       const previous = proxyProcess;
-      proxyProcess = null;
-      await terminateChild(previous);
+      if (!await terminateChild(previous)) throw new Error('Предыдущий процесс ещё не завершился');
+      if (proxyProcess === previous) proxyProcess = null;
     }
 
     try {
@@ -2783,11 +2430,10 @@ async function runProxyStartAttempt() {
         // No proxy configuration needed — it modifies packets in-flight
         const binDirectory = path.dirname(finalBinaryPath);
 
-        // Wait for any leftover winws to really be gone. Blindly firing taskkill
-        // and pausing 500ms was the Windows twin of the macOS orphan bug.
-        await killStrayWinws();
+        // The previous child must have exited before trying the next one.
+        if (proxyProcess) throw new Error('Дождитесь остановки движка.');
+        if (cancelRequested) break;
 
-        // Start winws.exe directly (app runs as admin via manifest)
         const generation = ++proxyGeneration;
         let spawnError = null;
         let winwsStderr = '';
@@ -2796,6 +2442,7 @@ async function runProxyStartAttempt() {
         try {
           child = spawn(finalBinaryPath, strategy.args, {
             cwd: binDirectory,
+            env: engineEnvironment(process.env),
             detached: false,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true
@@ -2829,9 +2476,7 @@ async function runProxyStartAttempt() {
         tallyFailures(probeFailures, failed);
 
         if (cancelRequested) {
-          proxyProcess = null;
-          await terminateChild(child);
-          await killStrayWinws();
+          if (await terminateChild(child) && proxyProcess === child) proxyProcess = null;
           break;
         }
 
@@ -2883,13 +2528,14 @@ async function runProxyStartAttempt() {
           } else {
             sendLog({ type: 'warning', message: `${strategy.name}: не прошла проверку соединения` });
           }
-          proxyProcess = null;
-          await terminateChild(child);
+          if (!await terminateChild(child)) throw new Error('Не удалось остановить предыдущую стратегию');
+          if (proxyProcess === child) proxyProcess = null;
           continue;
         }
       }
 
     } catch (error) {
+      if (process.platform === 'win32' && proxyProcess) throw error;
       sendLog({ type: 'warning', message: `${strategy.name}: ошибка — ${error.message}` });
       // Strategy failed, try next
     }
@@ -2949,36 +2595,32 @@ async function performStopProxy() {
 
   // Take our Discord block back out of hosts. Prepared unelevated so that when
   // there is no block the elevated step below is skipped entirely.
-  const hostsCleanup = prepareHostsRemoval();
+  const hostsCleanup = process.platform === 'win32' ? null : prepareHostsRemoval();
 
   // Restore QUIC (remove pf block) — on macOS this also applies the hosts
   // cleanup, in the same elevated call, so a disconnect costs one prompt at most.
   const macCleanup = disableQuicBlock(hostsCleanup);
   const windowsCleanup = applyHostsRemovalWindows(hostsCleanup);
 
-  // Stop winws monitor if running
-  stopWinwsMonitor();
-  
-  // Invalidate pending close handlers so a shutting-down process cannot report
-  // itself as an unexpected crash.
+  // Wait for our exact child before unlocking the engine switch.
   proxyGeneration++;
   if (proxyProcess) {
-    try { proxyProcess.kill('SIGTERM'); } catch (e) {}
-    proxyProcess = null;
+    const child = proxyProcess;
+    if (process.platform === 'win32') {
+      if (!await terminateChild(child)) {
+        cleanupFailed = true;
+        lastError = 'Не удалось подтвердить остановку движка. Повторите отключение.';
+        lastErrorCode = 'CLEANUP_FAILED';
+        sendStatus();
+        return { success: false, error: lastError };
+      }
+    } else {
+      try { child.kill('SIGTERM'); } catch (e) {}
+    }
+    if (child === proxyProcess) proxyProcess = null;
   }
-
-  // Kill all related processes synchronously for reliable cleanup
   if (process.platform === 'darwin') {
     try { execSync('pkill -x tpws 2>/dev/null; exit 0', { stdio: 'pipe', shell: '/bin/sh' }); } catch (e) {}
-  } else if (process.platform === 'win32') {
-    try {
-      execSync('taskkill /F /IM winws.exe', { stdio: 'pipe', timeout: 3000 });
-    } catch (e) {
-      // If direct kill fails (elevated process), try elevated taskkill
-      try {
-        execSync('powershell -command "Start-Process taskkill -ArgumentList \'/F\',\'/IM\',\'winws.exe\' -Verb RunAs -WindowStyle Hidden -Wait"', { stdio: 'pipe', timeout: 5000 });
-      } catch (e2) {}
-    }
   }
 
   isConnected = false;
@@ -3113,58 +2755,6 @@ function createTray() {
   });
 }
 
-// ============= AUTO-UPDATER =============
-
-function setupAutoUpdater() {
-  if (isDev) return; // Don't check for updates in dev mode
-  
-  const settings = loadSettings();
-  const { manualInstall } = resolveUpdateMode({ platform: process.platform, autoUpdate: settings.autoUpdate });
-  autoUpdater.autoDownload = !manualInstall;
-  autoUpdater.autoInstallOnAppQuit = !manualInstall;
-  
-  autoUpdater.on('checking-for-update', () => {
-    sendUpdateStatus('checking');
-  });
-  
-  autoUpdater.on('update-available', (info) => {
-    sendUpdateStatus(manualInstall ? 'manual-available' : 'available', info.version);
-  });
-  
-  autoUpdater.on('update-not-available', () => {
-    sendUpdateStatus('not-available');
-  });
-  
-  autoUpdater.on('download-progress', (progress) => {
-    if (mainWindow && mainWindow.webContents) {
-      mainWindow.webContents.send('update-download-progress', {
-        percent: Math.round(progress.percent),
-        transferred: progress.transferred,
-        total: progress.total
-      });
-    }
-  });
-  
-  autoUpdater.on('update-downloaded', (info) => {
-    sendUpdateStatus('downloaded', info.version);
-  });
-  
-  autoUpdater.on('error', () => {
-    sendUpdateStatus('error');
-  });
-  
-  // Check for updates after a short delay
-  setTimeout(() => {
-    autoUpdater.checkForUpdates().catch(() => {});
-  }, 5000);
-}
-
-function sendUpdateStatus(status, version = null) {
-  if (mainWindow && mainWindow.webContents) {
-    mainWindow.webContents.send('update-status', { status, version });
-  }
-}
-
 // ============= IPC HANDLERS =============
 
 ipcMain.handle('start-proxy', async () => {
@@ -3182,6 +2772,7 @@ ipcMain.handle('download-binaries', async () => {
 ipcMain.handle('get-status', () => {
   return { 
     connected: isConnected,
+    searching: isSearching,
     downloading: isDownloading,
     strategy: currentStrategy,
     outcome: currentOutcome,
@@ -3395,98 +2986,12 @@ async function updateHostsMacOS() {
   return { success: result.ok, error: result.error };
 }
 
-ipcMain.handle('clean-hosts', async () => {
-  const cleanup = prepareHostsRemoval();
-  if (!cleanup) return { success: true, removed: false };
-
-  if (process.platform === 'win32') {
-    const result = applyHostsRemovalWindows(cleanup);
-    return { success: result.ok, removed: result.ok, error: result.error };
-  }
-  const result = await runMacCleanup({ hostsCleanup: cleanup }, { execSync, sudoExec: sudo.exec.bind(sudo) });
-  return { success: result.ok, removed: result.hostsRestored, error: result.error };
-});
-
-ipcMain.handle('update-hosts-for-discord', async () => {
-  // The block is only correct while the bypass runs; disconnect takes it out
-  // again. Writing it while disconnected left pinned Discord addresses behind
-  // that broke Discord even under a VPN until the app was uninstalled (#46).
-  if (!isConnected) {
-    return {
-      success: false,
-      notConnected: true,
-      error: 'Записи в hosts нужны только пока обход включён: они добавляются при подключении и убираются при отключении. Подключитесь — hosts обновится сам.'
-    };
-  }
-  if (process.platform === 'darwin') {
-    return await updateHostsMacOS();
-  }
-  if (process.platform === 'win32' && app.isPackaged) return updateHostsWindowsDirect();
-  const hostsPath = getHostsPath();
-
-  // Goes through the same merge and the same integrity guard as the connect
-  // path. It used to write the *downloaded body* over the hosts file wholesale:
-  // the temp file handed to the elevated copy was the raw response, not the
-  // merged result, so pressing this button replaced the user's entire hosts file
-  // — localhost and all — with the upstream list.
-  const prepared = await prepareHostsUpdateForBatch(app.getPath('temp'));
-  if (!prepared.success) {
-    return { success: false, error: 'Проверка целостности hosts не пройдена — файл не тронут' };
-  }
-  if (!prepared.psScriptPath) {
-    return { success: true, hostsPath, alreadyExists: true };
-  }
-
-  const command = `powershell -ExecutionPolicy Bypass -NoProfile -File "${prepared.psScriptPath.replace(/\\/g, '\\\\')}"`;
-
-  if (isRunningAsAdmin()) {
-    try {
-      execSync(command, { stdio: 'pipe' });
-      sendLog({ type: 'success', message: 'Hosts обновлён для Discord/Telegram' });
-      return { success: true, hostsPath };
-    } catch (e) {
-      return { success: false, error: e.message || 'Ошибка' };
-    } finally {
-      try { fs.unlinkSync(prepared.psScriptPath); } catch (e) {}
-    }
-  }
-
-  sendLog({ type: 'info', message: 'Запрос прав для записи в hosts...' });
-  return new Promise((resolve) => {
-    sudo.exec(command, { name: 'UnblockPro update hosts' }, (err) => {
-      try { fs.unlinkSync(prepared.psScriptPath); } catch (e) {}
-      if (err && (err.message || '').toLowerCase().includes('cancel')) {
-        resolve({ success: false, error: 'Отклонено' });
-        return;
-      }
-      if (err) {
-        resolve({ success: false, error: err.message || 'Ошибка' });
-        return;
-      }
-      sendLog({ type: 'success', message: 'Hosts обновлён для Discord/Telegram' });
-      resolve({ success: true, hostsPath });
-    });
-  });
-});
-
-ipcMain.handle('clear-discord-cache', () => {
-  const discordBase = discordDataDir();
-  const dirs = ['Cache', 'Code Cache', 'GPUCache'];
-  let cleared = 0;
-  for (const d of dirs) {
-    const full = path.join(discordBase, d);
-    try {
-      if (fs.existsSync(full)) {
-        fs.rmSync(full, { recursive: true });
-        cleared++;
-      }
-    } catch (e) {}
-  }
-  sendLog({ type: 'info', message: cleared ? `Очищен кэш Discord (${cleared} папок)` : 'Кэш Discord не найден или уже пуст' });
-  return { success: true, cleared };
-});
+for (const channel of ['clean-hosts','update-hosts-for-discord','clear-discord-cache']) {
+  ipcMain.handle(channel, () => ({ success: false, error: 'Бета не меняет hosts и кэш Discord.' }));
+}
 
 ipcMain.handle('get-system-info', () => ({
+  beta: true,
   platform: process.platform,
   arch: process.arch,
   version: app.getVersion(),
@@ -3494,83 +2999,29 @@ ipcMain.handle('get-system-info', () => ({
   binaryPath: getBinaryPath()
 }));
 
-ipcMain.handle('get-settings', () => {
-  return loadSettings();
-});
+ipcMain.handle('get-settings', () => ({
+  ...loadSettings(), windowsEngine, autoUpdate: false, autoStart: false, autoConnect: false
+}));
 
-ipcMain.handle('install-update', async () => {
-  if (isDev) {
-    return { ok: false, error: 'В режиме разработки обновление недоступно' };
+// There is intentionally no beta update feed. A link back to stable must
+// never start a download or install into this separate app directory.
+for (const channel of ['install-update','check-for-updates','set-auto-start','set-auto-connect','set-auto-update']) {
+  ipcMain.handle(channel, () => ({ ok: false, success: false, url: 'https://github.com/by-sonic/unblock-pro/releases/latest' }));
+}
+
+ipcMain.handle('set-windows-engine', (_event, id) => {
+  if (process.platform !== 'win32' || isConnected || proxyProcess || isSearching || isDownloading ||
+      stopPromise || cleanupFailed || quitRequested) {
+    return { success: false, error: 'Сначала остановите подключение или дождитесь завершения поиска.' };
   }
-
-  const updateSettings = loadSettings();
-  const { manualInstall } = resolveUpdateMode({ platform: process.platform, autoUpdate: updateSettings.autoUpdate });
-  if (manualInstall) {
-    return {
-      ok: false,
-      manual: true,
-      url: 'https://github.com/by-sonic/unblock-pro/releases/latest'
-    };
-  }
-
-  if (mainWindow && mainWindow.webContents) {
-    mainWindow.webContents.send('update-status', { status: 'restarting' });
-  }
-
-  // Clean up proxy BEFORE triggering quit — prevents before-quit from blocking
-  // with heavy execSync calls (taskkill, pkill, networksetup).
-  quitRequested = true;
-  const stopped = await stopAndWaitForSearch();
-  if (!stopped.success) { quitRequested = false; return { ok: false, error: stopped.error }; }
-  app.isQuitting = true;
-
-  await new Promise(resolve => setTimeout(resolve, 300));
-
   try {
-    // isSilent=true: don't show installer window on Windows (avoids second UAC)
-    // isForceRunAfter=true: restart the app after installing
-    autoUpdater.quitAndInstall(true, true);
-  } catch (e) {
-    console.error('quitAndInstall failed:', e);
-    try {
-      if (mainWindow && mainWindow.webContents) {
-        mainWindow.webContents.send('update-status', { status: 'error' });
-      }
-    } catch (e2) {}
-    // Fallback: normal quit — autoInstallOnAppQuit=true will handle installation
-    app.quit();
-  }
-
-  // Safety net: force exit if the app is still alive after 5 seconds
-  setTimeout(() => { app.exit(0); }, 5000);
-
-  return { ok: true };
-});
-
-ipcMain.handle('check-for-updates', () => {
-  if (!isDev) autoUpdater.checkForUpdates().catch(() => {});
-});
-
-ipcMain.handle('set-auto-start', (event, enabled) => {
-  const settings = loadSettings();
-  settings.autoStart = enabled;
-  saveSettings(settings);
-  applyAutoStart(enabled);
-  return { success: true };
-});
-
-ipcMain.handle('set-auto-connect', (event, enabled) => {
-  const settings = loadSettings();
-  settings.autoConnect = enabled;
-  saveSettings(settings);
-  return { success: true };
-});
-
-ipcMain.handle('set-auto-update', (event, enabled) => {
-  const settings = loadSettings();
-  settings.autoUpdate = enabled;
-  saveSettings(settings);
-  return { success: true };
+    const next = switchEngine({ ...loadSettings(), windowsEngine }, id);
+    fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2));
+    windowsEngine = id;
+    clearError();
+    sendStatus();
+    return { success: true };
+  } catch (e) { return { success: false, error: e.message }; }
 });
 
 ipcMain.handle('get-strategies', () => {
@@ -3675,24 +3126,7 @@ if (!gotTheLock) {
     }
     sendStatus({ binaryExists });
     
-    // Setup auto-updater
-    setupAutoUpdater();
-    
-    // Apply saved auto-start setting
-    const settings = loadSettings();
-    applyAutoStart(settings.autoStart);
-    
-    // Auto-connect if enabled
-    if (settings.autoConnect) {
-      setTimeout(() => {
-        // Nothing awaits this one, so it must not be able to become an
-        // unhandled rejection in the main process.
-        startProxy().catch((e) => {
-          sendLog({ type: 'error', message: `Автоподключение не удалось: ${e.message}` });
-        });
-      }, 1500);
-    }
-    
+    // Beta is opt-in on every launch.
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
@@ -3734,18 +3168,7 @@ if (!gotTheLock) {
     try { macNetworkSettings?.restore(); } catch (e) {}
     // Normal quit awaits privileged cleanup in before-quit. The process exit
     // event cannot await a password dialog, so do not report false success here.
-    try { stopWinwsMonitor(); } catch (e) {}
     try { if (proxyProcess) proxyProcess.kill(); } catch (e) {}
-    if (process.platform === 'darwin') {
-      try { execSync('pkill -x tpws 2>/dev/null; exit 0', { stdio: 'pipe', shell: '/bin/sh' }); } catch (e) {}
-    } else if (process.platform === 'win32') {
-      // Try normal taskkill first, then elevated if it fails (winws may be running as admin)
-      try { execSync('taskkill /F /IM winws.exe', { stdio: 'pipe', timeout: 3000 }); } catch (e) {
-        try {
-          execSync('powershell -command "Start-Process taskkill -ArgumentList \'/F\',\'/IM\',\'winws.exe\' -Verb RunAs -WindowStyle Hidden -Wait"', { stdio: 'pipe', timeout: 5000 });
-        } catch (e2) {}
-      }
-    }
   }
 
   process.on('exit', emergencyCleanup);

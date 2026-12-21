@@ -1,0 +1,11 @@
+UnblockPro Beta for Windows
+Flowseal 1.10.4 and 2.0.0
+https://github.com/Flowseal/zapret-discord-youtube/tree/1.10.4
+https://github.com/Flowseal/zapret-discord-youtube/tree/2.0.0
+https://github.com/bol-van/zapret
+https://github.com/bol-van/zapret2/tree/v1.0.7
+https://github.com/basil00/WinDivert/tree/v2.2.2
+Cygwin DLL (unmodified)
+https://cygwin.com/licensing.html
+https://cygwin.com/git/?p=newlib-cygwin.git
+https://cygwin.com/packages/summary/cygwin.html

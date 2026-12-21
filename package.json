@@ -1,6 +1,6 @@
 {
-  "name": "unblock-pro",
-  "version": "2.0.34",
+  "name": "unblock-pro-beta",
+  "version": "2.1.0-beta",
   "description": "Обход блокировок Discord и YouTube в России — автоматический DPI bypass для macOS и Windows",
   "main": "src/main/main.js",
   "scripts": {
@@ -13,7 +13,8 @@
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "build:all": "electron-builder --mac --win",
-    "download-binaries": "node scripts/download-binaries.js"
+    "download-binaries": "node scripts/download-binaries.js",
+    "prebuild:win": "node scripts/prepare-flowseal2.js"
   },
   "keywords": [
     "discord",
@@ -45,8 +46,8 @@
     "electron-updater": "^6.7.3"
   },
   "build": {
-    "appId": "com.sonic.unblockpro",
-    "productName": "UnblockPro",
+    "appId": "com.sonic.unblockpro.beta",
+    "productName": "UnblockPro Beta",
     "directories": {
       "output": "dist"
     },
@@ -62,8 +63,8 @@
         ]
       },
       {
-        "from": "scripts/uninstall-clean-hosts.ps1",
-        "to": "uninstall-clean-hosts.ps1"
+        "from": "build/third-party",
+        "to": "third-party"
       }
     ],
     "mac": {
@@ -121,11 +122,9 @@
       "oneClick": true,
       "perMachine": true,
       "include": "build/installer.nsh",
-      "artifactName": "UnblockPro-${version}-win-setup.${ext}"
+      "artifactName": "UnblockPro-${version}-win-setup.${ext}",
+      "runAfterFinish": false
     },
-    "publish": {
-      "provider": "github",
-      "releaseType": "release"
-    }
+    "publish": null
   }
 }

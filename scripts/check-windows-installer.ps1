@@ -1,26 +1,58 @@
-# Installs the built setup on the CI runner and checks what the user gets:
-# every installed file readable, the app's own protected-runtime inspection
-# passing, and a clean uninstall. With -PreviousSetup it first installs that
-# release, so upgrading over a broken install is covered too (#79: 2.0.24 and
-# 2.0.25 left every installed file with an empty DACL).
-#
-# Runs on a throwaway runner only: it installs into Program Files.
+# Windows beta only. Install a working stable release, then install, reinstall
+# and remove the beta on a disposable CI runner. Neither app should start.
 
 param(
   [Parameter(Mandatory = $true)][string]$Setup,
-  [string]$PreviousSetup
+  [Parameter(Mandatory = $true)][string]$PreviousSetup
 )
 
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+  throw 'Installer checks require a disposable GitHub-hosted Windows runner.'
+}
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$dir = Join-Path $env:ProgramFiles 'UnblockPro'
-$exe = Join-Path $dir 'UnblockPro.exe'
+$stableDir = Join-Path $env:ProgramFiles 'UnblockPro'
+$stableExe = Join-Path $stableDir 'UnblockPro.exe'
+$stableUninstaller = Join-Path $stableDir 'Uninstall UnblockPro.exe'
+$dir = Join-Path $env:ProgramFiles 'UnblockPro Beta'
+$exe = Join-Path $dir 'UnblockPro Beta.exe'
+$uninstaller = Join-Path $dir 'Uninstall UnblockPro Beta.exe'
+foreach ($folder in @($stableDir, $dir)) {
+  if (Test-Path -LiteralPath $folder) { throw "Expected a clean runner, found $folder" }
+}
 
-function Invoke-Setup([string]$path) {
-  Write-Host "Installing $path"
-  $process = Start-Process -FilePath $path -ArgumentList '/S' -Wait -PassThru
+function Invoke-SilentInstaller([string]$path) {
+  Write-Host "Running silent setup or removal: $path"
+  $process = Start-Process -FilePath $path -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
   if ($process.ExitCode -ne 0) { throw "$path exited with $($process.ExitCode)" }
-  if (-not (Test-Path -LiteralPath $exe)) { throw "$exe is missing after install" }
+  if (Get-Process -Name 'UnblockPro', 'UnblockPro Beta' -ErrorAction SilentlyContinue) {
+    throw 'A silent installer started the application.'
+  }
+}
+
+function Get-UninstallEntry([string]$uninstallPath) {
+  $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  Get-ItemProperty -Path $key | Where-Object {
+    $_.UninstallString -eq ('"' + $uninstallPath + '" /allusers')
+  }
+}
+
+function Get-StableSnapshot {
+  $entry = @(Get-UninstallEntry $stableUninstaller)
+  if ($entry.Count -ne 1) { throw 'Expected one stable uninstall registration.' }
+  $entry[0].PSChildName
+  $entry[0].DisplayVersion
+  (Get-Acl -LiteralPath $stableExe).Sddl
+  foreach ($file in @($stableExe, $stableUninstaller, (Join-Path $stableDir 'resources\app.asar'))) {
+    (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+  }
+}
+
+function Assert-StableUnchanged {
+  $after = @(Get-StableSnapshot)
+  if (Compare-Object -ReferenceObject $stableSnapshot -DifferenceObject $after -SyncWindow 0) {
+    throw 'The beta modified the stable installation or its uninstall registration.'
+  }
 }
 
 function Get-UnreadableFiles {
@@ -32,6 +64,11 @@ function Get-UnreadableFiles {
 }
 
 function Assert-Installed {
+  if (@(Get-UninstallEntry $uninstaller).Count -ne 1) { throw 'Missing beta uninstall registration.' }
+  if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw 'Beta uninstaller missing.' }
+  if (Test-Path -LiteralPath (Join-Path $dir 'resources\uninstall-clean-hosts.ps1')) {
+    throw 'The beta must not ship the stable hosts cleanup script.'
+  }
   $unreadable = @(Get-UnreadableFiles)
   if ($unreadable.Count -gt 0) {
     $unreadable | Select-Object -First 20 | ForEach-Object { Write-Host "  unreadable: $_" }
@@ -49,34 +86,41 @@ function Assert-Installed {
 
   # The same inspection the app performs before every engine launch.
   $check = @'
+const path = require('node:path');
 const { inspectProtectedWindowsRuntime } = require('./src/main/windows-protected-runtime');
 const { FLOWSEAL_REQUIRED_WINDOWS_FILES } = require('./src/main/flowseal-bundle');
+const { verifyFlowseal2 } = require('./src/main/flowseal2-bundle');
 const result = inspectProtectedWindowsRuntime({
   resourcesPath: process.argv[1], executablePath: process.argv[2], requiredFiles: FLOWSEAL_REQUIRED_WINDOWS_FILES
 });
 console.log(JSON.stringify(result));
-process.exit(result.ok ? 0 : 1);
+if (!result.ok) process.exit(1);
+if (!verifyFlowseal2(path.join(result.runtimeDir, 'v2'))) {
+  throw new Error('Installed Flowseal 2 bundle failed integrity verification');
+}
 '@
   Push-Location $repoRoot
   try { node -e $check (Join-Path $dir 'resources') $exe } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw 'Protected runtime inspection rejected the installed app' }
-  Write-Host 'Installed files are readable and the protected runtime check passes.'
+  Write-Host 'Installed files are readable. Runtime ACLs and the Flowseal 2 manifest passed.'
 }
 
-if ($PreviousSetup) {
-  Invoke-Setup $PreviousSetup
-  $broken = @(Get-UnreadableFiles).Count
-  Write-Host "Previous release left $broken unreadable files."
+Invoke-SilentInstaller $PreviousSetup
+$stableSnapshot = @(Get-StableSnapshot)
+foreach ($pass in @('install', 'reinstall')) {
+  Write-Host "Beta $pass"
+  Invoke-SilentInstaller $Setup
+  Assert-Installed
+  Assert-StableUnchanged
 }
 
-Invoke-Setup $Setup
-Assert-Installed
-
-$uninstaller = Join-Path $dir 'Uninstall UnblockPro.exe'
-Write-Host "Uninstalling with $uninstaller"
-Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait | Out-Null
+Invoke-SilentInstaller $uninstaller
 # The NSIS uninstaller re-launches itself from %TEMP%, so -Wait returns early.
 $deadline = (Get-Date).AddSeconds(120)
-while ((Test-Path -LiteralPath $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-if (Test-Path -LiteralPath $exe) { throw "$exe is still present after uninstall" }
-Write-Host 'Uninstall removed the app.'
+while (((Test-Path -LiteralPath $dir) -or (Get-UninstallEntry $uninstaller)) -and (Get-Date) -lt $deadline) {
+  Start-Sleep -Seconds 2
+}
+if (Test-Path -LiteralPath $dir) { throw "$dir is still present after uninstall" }
+if (Get-UninstallEntry $uninstaller) { throw 'Beta uninstall registration was not removed.' }
+Assert-StableUnchanged
+Write-Host 'Beta uninstalled. Stable files, permissions and uninstall entry are intact.'

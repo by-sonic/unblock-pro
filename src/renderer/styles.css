@@ -122,6 +122,15 @@ body {
   color: var(--text-primary);
 }
 
+.beta-badge {
+  padding: 2px 7px;
+  font-size: 11px;
+  color: var(--accent-yellow);
+  background: var(--accent-yellow-glow);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 6px;
+}
+
 .logo {
   width: 24px;
   height: 24px;
@@ -643,7 +652,30 @@ body {
   padding: 12px 0;
 }
 
-.setting-row + .setting-row {
+[data-stable-only][hidden] {
+  display: none;
+}
+
+#engineSetting {
+  border-bottom: 1px solid var(--border-color);
+}
+
+#engineSetting .setting-row { gap: 8px; }
+#engineHint, #betaUpdateNote { color: var(--text-secondary); }
+#betaUpdateNote { padding-bottom: 12px; }
+#engineMessage:not(:empty) {
+  color: #ff9797;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  padding-bottom: 12px;
+}
+
+.strategy-select:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.setting-row:not([hidden]) + .setting-row {
   border-top: 1px solid var(--border-color);
 }
 

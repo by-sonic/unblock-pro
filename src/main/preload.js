@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
   
   // Strategy selection
   getStrategies: () => ipcRenderer.invoke('get-strategies'),
+  setWindowsEngine: (id) => ipcRenderer.invoke('set-windows-engine', id),
   setSelectedStrategy: (name) => ipcRenderer.invoke('set-selected-strategy', name),
   setCustomTarget: (url) => ipcRenderer.invoke('set-custom-target', url),
   setProxyPort: (port) => ipcRenderer.invoke('set-proxy-port', port),

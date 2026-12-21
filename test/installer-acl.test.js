@@ -18,9 +18,22 @@ test('installer pins inheritable grants on the folder only, never recursively (#
   assert.ok(commands.some((line) => line.includes('icacls "$INSTDIR\\*" /reset /T')), 'children must inherit the folder ACL');
 });
 
-test('installer repairs a broken install before the old uninstaller runs', () => {
+test('beta installer refuses to overwrite or repair the stable directory', () => {
   const init = /!macro customInit([\s\S]*?)!macroend/.exec(installer);
   assert.ok(init, 'customInit runs in .onInit, before uninstallOldVersion');
-  assert.match(init[1], /icacls "\$INSTDIR" \/reset \/T/);
-  assert.match(init[1], /FileExists/, 'only an existing app folder is reset');
+  assert.ok(init[1].includes('$INSTDIR != "$PROGRAMFILES64\\UnblockPro Beta"'));
+  assert.match(init[1], /SetErrorLevel 1\s+Abort/);
+  assert.doesNotMatch(init[1], /icacls/);
+});
+
+test('beta uses a separate per-machine identity and does not ship or invoke hosts cleanup', () => {
+  const { name, build } = require('../package.json');
+  assert.equal(name, 'unblock-pro-beta');
+  assert.equal(build.productName, 'UnblockPro Beta');
+  assert.ok(build.appId && build.appId !== 'com.sonic.unblockpro');
+  assert.equal(build.nsis.oneClick, true);
+  assert.equal(build.nsis.perMachine, true);
+  assert.equal(build.nsis.runAfterFinish, false);
+  assert.doesNotMatch(JSON.stringify(build.extraResources), /uninstall-clean-hosts/i);
+  assert.doesNotMatch(installer, /!macro customUnInstall|uninstall-clean-hosts/i);
 });

@@ -2,13 +2,19 @@
 
 // Renderer-only fixture: no production main process, network or system changes.
 const { contextBridge, ipcRenderer } = require('electron');
-const status = { connected: false, binaryExists: true };
 const noop = async () => ({ success: true });
+const fixture = () => ipcRenderer.invoke('fixture-config');
 contextBridge.exposeInMainWorld('api', {
-  getSystemInfo: async () => ({ platform: 'darwin', version: 'test', binaryExists: true }),
-  getStrategies: async () => ['Test strategy'],
-  getStatus: async () => status,
-  getSettings: async () => ({ selectedStrategy: 'auto', customTargetUrl: '' }),
+  getSystemInfo: fixture,
+  getStrategies: async () => {
+    const { selectedStrategy } = await fixture();
+    // Settings can arrive before the corresponding options.
+    await new Promise(resolve => setTimeout(resolve, 15));
+    return [selectedStrategy];
+  },
+  getStatus: async () => ({ connected: false, binaryExists: (await fixture()).binaryExists }),
+  getSettings: fixture,
+  setWindowsEngine: (id) => ipcRenderer.invoke('fixture-engine', id),
   getLogs: async () => [{ type: 'info', message: 'Renderer smoke fixture', timestamp: Date.now() }],
   getCustomDomains: async () => ({ include: [], exclude: [] }),
   startProxy: noop, stopProxy: noop, downloadBinaries: noop,

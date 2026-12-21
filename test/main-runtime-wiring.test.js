@@ -20,7 +20,7 @@ test('installed Windows strategies use their verified bundled payloads without r
   const runtime = 'C:\\Program Files\\UnblockPro\\resources\\bin';
   let seen;
   const build = strategyBuilder({
-    process: { platform: 'win32' }, app: { isPackaged: true }, path: path.win32,
+    windowsEngine: 'v1', process: { platform: 'win32' }, app: { isPackaged: true }, path: path.win32,
     getBinaryPath: () => path.win32.join(runtime, 'winws.exe'),
     getResourcePath: () => 'C:\\Users\\user\\AppData\\Roaming\\UnblockPro\\bin\\win32',
     ensureHostLists: () => 'generated-lists',
@@ -36,7 +36,7 @@ test('development strategy assembly retains its writable runtime and pattern gen
   const runtime = 'C:\\workspace\\bin\\win32';
   const generated = [];
   const build = strategyBuilder({
-    process: { platform: 'win32' }, app: { isPackaged: false }, path: path.win32,
+    windowsEngine: 'v1', process: { platform: 'win32' }, app: { isPackaged: false }, path: path.win32,
     getBinaryPath: () => path.win32.join(runtime, 'winws.exe'), getResourcePath: () => runtime,
     ensureHostLists: () => 'generated-lists', ensureBinPatternFiles: (bin) => generated.push(bin),
     buildWin32Strategies: (bin) => [bin], reorderStrategies: (items) => items

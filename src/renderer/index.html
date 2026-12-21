@@ -17,6 +17,7 @@
       <div class="title-text">
         <span class="logo">U</span>
         UnblockPro
+        <span class="beta-badge" id="betaBadge" hidden>Бета</span>
       </div>
       <div class="window-controls">
         <button class="window-btn minimize" id="minimizeBtn" title="Свернуть">
@@ -235,9 +236,22 @@
 
       <!-- Settings -->
       <div class="settings-card">
+        <div id="engineSetting" hidden>
+          <div class="setting-row">
+            <div class="setting-info">
+              <label class="setting-label" for="engineSelect">Движок Windows</label>
+              <span id="engineHint" class="setting-desc">Основной комплект</span>
+            </div>
+            <select class="strategy-select" id="engineSelect" aria-describedby="engineHint engineMessage" disabled>
+              <option value="v1">Flowseal 1.10.4</option>
+              <option value="v2">Zapret 2 · тест</option>
+            </select>
+          </div>
+          <p id="engineMessage" role="status"></p>
+        </div>
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">Стратегия</span>
+            <label class="setting-label" for="strategySelect">Стратегия</label>
             <span class="setting-desc">Выберите вручную, если авто не подошло</span>
           </div>
           <select class="strategy-select" id="strategySelect">
@@ -258,7 +272,7 @@
           <button id="savePortBtn" type="button" class="target-save">Сохранить порт</button>
           <p id="portMessage" class="setting-desc" role="status" aria-live="polite"></p>
         </div>
-        <div class="setting-row">
+        <div class="setting-row" data-stable-only hidden>
           <div class="setting-info">
             <span class="setting-label">Автозапуск</span>
             <span class="setting-desc">Запускать при старте системы</span>
@@ -268,7 +282,7 @@
             <span class="toggle-slider"></span>
           </label>
         </div>
-        <div class="setting-row">
+        <div class="setting-row" data-stable-only hidden>
           <div class="setting-info">
             <span class="setting-label">Автоподключение</span>
             <span class="setting-desc">Подключаться при запуске</span>
@@ -278,7 +292,7 @@
             <span class="toggle-slider"></span>
           </label>
         </div>
-        <div class="setting-row">
+        <div class="setting-row" data-stable-only hidden>
           <div class="setting-info">
             <span class="setting-label">Обновлять автоматически</span>
             <span class="setting-desc">Выкл — только уведомлять, ставить вручную</span>
@@ -288,6 +302,7 @@
             <span class="toggle-slider"></span>
           </label>
         </div>
+        <p id="betaUpdateNote" class="setting-desc" hidden>Бета запускается и обновляется вручную.</p>
       </div>
 
       <!-- Logs panel -->
@@ -334,10 +349,13 @@
           </svg>
           <span>Как это работает</span>
         </div>
-        <div class="info-text">
+        <div class="info-text" data-stable-only hidden>
           Приложение автоматически находит рабочую стратегию обхода DPI для вашего провайдера и разблокирует Discord, YouTube и другие сервисы. Все работает локально, без VPN-серверов.
         </div>
-        <div class="info-actions">
+        <div class="info-text" id="betaHelp" hidden>
+          Выберите движок и нажмите «Подключить». Автоподбор проверит его стратегии. Чтобы сменить движок, сначала отключитесь.
+        </div>
+        <div class="info-actions" data-stable-only hidden>
           <button type="button" class="link-btn" id="updateHostsBtn" title="Прописывает адреса Discord, Telegram и GitHub в hosts в обход подмены DNS (нужны права админа)">
             Обновить hosts
           </button>
