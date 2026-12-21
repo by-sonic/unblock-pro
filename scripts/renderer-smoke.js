@@ -6,6 +6,7 @@ const { app, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { guardWindowZoom } = require('../src/main/window-zoom');
 
 const errors = [];
 const measurements = [];
@@ -29,11 +30,15 @@ app.whenReady().then(async () => {
     if (detail && typeof detail === 'object' && detail.level === 'error') errors.push(detail.message);
     else if (detail === 3) errors.push(args[1]);
   });
+  // Simulate a reduced page zoom at navigation, independently of screen DPI.
+  win.webContents.once('dom-ready', () => win.webContents.setZoomFactor(0.5));
+  guardWindowZoom(win);
   await win.loadFile(path.join(__dirname, '../src/renderer/index.html'));
   await tick(win);
+  assert.equal(win.webContents.getZoomFactor(), 1);
   assert.equal(await win.webContents.executeJavaScript('document.querySelector("#platformBadge").textContent'), 'macOS');
 
-  for (const height of [560, 680, 900]) {
+  for (const height of [560, 600, 680, 900]) {
     win.setContentSize(420, height);
     for (const expanded of [false, true]) {
       await win.webContents.executeJavaScript(`
@@ -68,16 +73,29 @@ app.whenReady().then(async () => {
   win.webContents.send('fixture-status', { connected: true, binaryExists: true,
     outcome: { level: 'partial', services: { youtube: true, discord: false } } });
   await tick(win);
-  const partial = await win.webContents.executeJavaScript(`({
+  const readServiceStatus = () => win.webContents.executeJavaScript(`({
     text: document.getElementById('statusText').textContent,
     partial: document.getElementById('statusIndicator').classList.contains('partial'),
     discord: document.getElementById('badgeDiscord').classList.contains('is-blocked'),
-    youtube: document.getElementById('badgeYoutube').classList.contains('is-blocked')
+    youtube: document.getElementById('badgeYoutube').classList.contains('is-blocked'),
+    badgesVisible: document.getElementById('serviceBadges').checkVisibility(),
+    noteVisible: document.getElementById('partialNote').checkVisibility(),
+    note: document.getElementById('partialNote').textContent
   })`);
+  const partial = await readServiceStatus();
   assert.equal(partial.text, 'Защита частичная');
   assert.equal(partial.partial, true);
   assert.equal(partial.discord, true);
   assert.equal(partial.youtube, false);
+  win.webContents.send('fixture-status', { connected: true, binaryExists: true,
+    outcome: { level: 'partial', media: 'unknown', services: { youtube: true, discord: true } } });
+  await tick(win);
+  const unknownMedia = await readServiceStatus();
+  assert.deepEqual(unknownMedia, {
+    text: 'Защита частичная', partial: true, discord: false, youtube: false,
+    badgesVisible: true, noteVisible: true,
+    note: 'Страница YouTube и Discord доступны. Видеосервер YouTube не проверен.'
+  });
   win.webContents.send('fixture-status', { connected: true, binaryExists: true,
     outcome: { targetUrl: 'https://example.com/path', level: 'full', services: { youtube: null, discord: null, target: true } } });
   await tick(win);
@@ -103,7 +121,7 @@ app.whenReady().then(async () => {
   })()`), 'Скопировано');
   assert.deepEqual(errors, []);
   fs.mkdirSync(path.join(__dirname, '../temp'), { recursive: true });
-  fs.writeFileSync(path.join(__dirname, '../temp/renderer-smoke.json'), JSON.stringify({ electron: process.versions.electron, measurements, partial, targetState, saved, errors }, null, 2));
+  fs.writeFileSync(path.join(__dirname, '../temp/renderer-smoke.json'), JSON.stringify({ electron: process.versions.electron, measurements, partial, unknownMedia, targetState, saved, errors }, null, 2));
   console.log(JSON.stringify({ ok: true, electron: process.versions.electron, layouts: measurements.length, partial, errors }));
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

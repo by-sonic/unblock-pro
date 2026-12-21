@@ -6,7 +6,7 @@ const https = require('https');
 const crypto = require('crypto');
 const dns = require('dns');
 const os = require('os');
-const tls = require('tls');
+const { probeGateway } = require('./discord-gateway');
 const sudo = require('@vscode/sudo-prompt');
 const { isMachOBinary, isMachOBinaryRunnable } = require('./binary-format');
 const {
@@ -21,7 +21,7 @@ const {
 const { copyFileResilient } = require('./safe-copy');
 const { inspectProtectedWindowsRuntime, systemPowerShellPath } = require('./windows-protected-runtime');
 const { runMacCleanup, runMacConnect } = require('./macos-cleanup');
-const { createMacNetworkSettings, listNetworkServices, networkSetup } = require('./mac-network-settings');
+const { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns } = require('./mac-network-settings');
 const { DEFAULT_PROXY_PORT, normalizeProxyPort, resolveProxyPort } = require('./proxy-port');
 const { appendLogLine, buildLogReport, readLogTail } = require('./log-report');
 const {
@@ -41,6 +41,7 @@ const { probeSocksRuntime } = require('./mac-runtime');
 const { buildMirrorUrls } = require('./mirror-urls');
 const { buildStrategySweepBatch, parseSweepResult } = require('./windows-batch');
 const { runServiceProbes } = require('./service-probe-run');
+const { createMediaProbe } = require('./youtube-media');
 const { normalizeTargetUrl, buildTargetOutcome, includeTargetInLists } = require('./custom-target');
 const { HOSTS_DATA } = require('./hosts-data');
 const { legacyBlockData } = require('./hosts-legacy');
@@ -1487,15 +1488,6 @@ async function downloadAndExtractBinaries() {
   const tempDir = path.join(app.getPath('temp'), 'unblock-pro-temp');
   
   try {
-    // On Windows, try to add Defender exclusion so WinDivert driver isn't deleted
-    if (process.platform === 'win32') {
-      try {
-        execSync(`powershell -command "Add-MpPreference -ExclusionPath '${platformDir}'" `, { stdio: 'pipe' });
-      } catch (e) {
-        // May fail without admin — non-critical
-      }
-    }
-    
     // Clean up any leftover temp files from previous attempts (fixes EPERM on Windows)
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (e) {}
     
@@ -1714,11 +1706,11 @@ async function downloadAndExtractBinaries() {
     } else if (error.message.includes('ENOTFOUND') || error.message.includes('getaddrinfo')) {
       errorMsg = 'Нет доступа к серверу — проверьте интернет-соединение';
     } else if (error.message.includes('EBUSY') || error.code === 'EBUSY') {
-      errorMsg = 'Файл драйвера WinDivert занят. Отключите обход (кнопка «Стоп»), закройте другие приложения обхода блокировок и антивирус, затем повторите';
+      errorMsg = 'Файл драйвера WinDivert занят. Отключите обход (кнопка «Стоп»), закройте другие приложения обхода блокировок, затем повторите';
     } else if (error.message.includes('EPERM') || error.message.includes('EACCES')) {
       errorMsg = 'Нет прав для записи файлов — запустите от администратора';
     } else if (error.message.includes('Cannot write')) {
-      errorMsg = 'Файл заблокирован — закройте антивирус и попробуйте снова';
+      errorMsg = 'Файл заблокирован. Проверьте журнал защиты Windows и целостность установки.';
     } else if (error.message.includes('not found')) {
       errorMsg = 'Бинарник не найден в архиве';
     }
@@ -1920,13 +1912,14 @@ function testSingleConnection(port, timeoutSec, url) {
   });
 }
 
-async function testProxyConnection(port = tpwsPort, timeouts = PROBE_TIMEOUTS) {
+async function testProxyConnection(port = tpwsPort, timeouts = PROBE_TIMEOUTS, mediaProbe = createMediaProbe()) {
   const { screenTimeoutSec, fullTimeoutSec } = timeouts;
   return runServiceProbes({
     targetUrl: activeTargetUrl,
     shouldAbort: () => cancelRequested,
     screen: (url) => testSingleConnection(port, screenTimeoutSec, url),
     full: (url) => testSingleConnection(port, fullTimeoutSec, url),
+    youtubeExtra: () => mediaProbe({ port, seconds: screenTimeoutSec, shouldAbort: () => cancelRequested }),
     log: sendLog
   });
 }
@@ -1969,6 +1962,7 @@ function testSingleDirectConnection(url, timeoutSec = 10) {
           }
         });
         const done = () => {
+          if (wholeBody && !res.complete) { finish(false); return; }
           const body = Buffer.concat(chunks);
           finish(validateProbe(
             url,
@@ -1989,53 +1983,7 @@ function testSingleDirectConnection(url, timeoutSec = 10) {
   });
 }
 
-// Test WebSocket handshake to Discord gateway — same as Discord app does. If this fails, app won't load.
-function testDiscordWebSocketGateway(timeoutSec = 12) {
-  return new Promise((resolve) => {
-    const host = 'gateway.discord.gg';
-    const timeoutMs = timeoutSec * 1000;
-    let resolved = false;
-    const done = (ok) => {
-      if (resolved) return;
-      resolved = true;
-      try { socket.destroy(); } catch (e) {}
-      resolve(ok);
-    };
-    let socket;
-    try {
-      socket = tls.connect({
-        host,
-        port: 443,
-        servername: host,
-        rejectUnauthorized: true
-      }, () => {
-        const key = Buffer.allocUnsafe(16);
-        for (let i = 0; i < 16; i++) key[i] = Math.floor(Math.random() * 256);
-        const req =
-          `GET /?v=10&encoding=json HTTP/1.1\r\n` +
-          `Host: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
-          `Sec-WebSocket-Key: ${key.toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`;
-        socket.write(req);
-      });
-      socket.setEncoding('utf8');
-      let data = '';
-      socket.on('data', (chunk) => {
-        data += chunk;
-        if (data.includes('\r\n\r\n')) {
-          const statusLine = data.split('\r\n')[0];
-          done(statusLine.includes('101'));
-        }
-      });
-      socket.on('error', () => done(false));
-      socket.on('timeout', () => done(false));
-      socket.setTimeout(timeoutMs);
-    } catch (e) {
-      resolve(false);
-    }
-  });
-}
-
-async function testDirectConnection(timeouts = PROBE_TIMEOUTS) {
+async function testDirectConnection(timeouts = PROBE_TIMEOUTS, mediaProbe = createMediaProbe()) {
   const { screenTimeoutSec, fullTimeoutSec } = timeouts;
   // winws works at driver level — test with direct HTTPS requests (no SOCKS proxy).
   
@@ -2053,13 +2001,15 @@ async function testDirectConnection(timeouts = PROBE_TIMEOUTS) {
     shouldAbort: () => cancelRequested,
     screen: (url) => testSingleDirectConnection(url, screenTimeoutSec),
     full: (url) => testSingleDirectConnection(url, fullTimeoutSec),
-    discordExtra: () => testDiscordWebSocketGateway(fullTimeoutSec),
+    youtubeExtra: () => mediaProbe({ seconds: screenTimeoutSec, shouldAbort: () => cancelRequested }),
+    discordExtra: async () => (await probeGateway({ timeoutMs: fullTimeoutSec * 1000 })).ok,
     log: sendLog
   });
 
   // Informational only — voice/media never decided acceptance and still does not.
   if (result.outcome.services.discord) {
     for (const url of discordMediaEndpoints) {
+      if (cancelRequested) break;
       if (await testSingleDirectConnection(url, fullTimeoutSec)) {
         sendLog({ type: 'info', message: 'Discord media: доступен' });
         break;
@@ -2226,7 +2176,7 @@ async function startProxyWindowsElevated(finalBinaryPath, strategies, totalStrat
       try {
         const parsed = parseSweepResult(fs.readFileSync(resultFile, 'utf8'));
         if (parsed.found) {
-          resolve({ success: true, strategy: parsed.strategy, outcome: parsed.target ? buildTargetOutcome(activeTargetUrl, true) : buildOutcome(parsed.services) });
+          resolve({ success: true, strategy: parsed.strategy, outcome: parsed.target ? buildTargetOutcome(activeTargetUrl, true) : buildOutcome(parsed.services, parsed.services.youtube ? 'unknown' : undefined) });
         } else {
           resolve({ success: false, error: 'Ни одна стратегия не сработала', errorCode: 'ALL_STRATEGIES_FAILED' });
         }
@@ -2488,11 +2438,19 @@ async function runProxyStartAttempt() {
     if (cancelRequested) return { success: false, error: 'Отменено' };
     if (!runCheck.ok) return await failMacRuntime(runCheck.reason);
 
-    // Set clean DNS (1.1.1.1, 8.8.8.8) to avoid ISP DNS poisoning for Discord
-    const dnsSettings = macNetworkSettings.setDns(services);
-    if (dnsSettings.changed) sendLog({ type: 'info', message: 'DNS установлен на 1.1.1.1 / 8.8.8.8 (защита от подмены)' });
-    if (dnsSettings.applied < services.length) {
-      sendLog({ type: 'warning', message: 'Не для всех активных служб удалось настроить DNS' });
+    // A custom target can be a private name. Keep it on the system resolver.
+    const servers = activeTargetUrl ? null : await selectFallbackDns();
+    if (cancelRequested) return { success: false, error: 'Отменено' };
+    if (servers?.length) {
+      const dnsSettings = macNetworkSettings.setDns(services, { servers, automaticOnly: true });
+      if (dnsSettings.changed) sendLog({ type: 'info', message: `Временно включены резервные DNS (${servers.join(', ')})` });
+      if (dnsSettings.applied < services.length) {
+        sendLog({ type: 'warning', message: 'На части сетевых служб DNS остался без изменений. Настройки DNS, заданные вручную, сохраняются.' });
+      }
+    } else if (servers) {
+      sendLog({ type: 'warning', message: 'DNS не разрешил часть имён. Резервные серверы не прошли проверку, настройки сохранены.' });
+    } else {
+      sendLog({ type: 'info', message: 'Используется системный DNS без изменений' });
     }
     // Block QUIC (UDP 443) so YouTube uses TCP which goes through tpws, and put
     // the hosts block in place: one password dialog for both.
@@ -2550,7 +2508,7 @@ async function runProxyStartAttempt() {
   sendLog({ type: 'info', message: `Начинаю перебор ${totalStrategies} стратегий...` });
 
   if (process.platform === 'darwin') {
-    // Flush DNS cache so new hosts entries and clean DNS take effect immediately
+    // Flush DNS cache so new hosts entries and any fallback DNS take effect immediately
     flushDnsCache();
     sendLog({ type: 'info', message: 'DNS кэш очищен' });
 
@@ -2609,7 +2567,7 @@ async function runProxyStartAttempt() {
       try { fs.unlinkSync(finalBinaryPath); } catch(e) {}
       const dlResult = await downloadAndExtractBinaries();
       if (!dlResult.success) {
-        lastError = 'Не удалось скачать WinDivert. Добавьте папку приложения в исключения антивируса.';
+        lastError = 'Не удалось скачать WinDivert. Проверьте соединение и целостность установки.';
         lastErrorCode = 'WINDIVERT_MISSING';
         sendLog({ type: 'error', message: lastError });
         strategyProgress = null;
@@ -2617,7 +2575,7 @@ async function runProxyStartAttempt() {
         return { success: false, error: lastError };
       }
       if (!fs.existsSync(driverFile)) {
-        lastError = 'WinDivert64.sys удалён антивирусом. Добавьте папку в исключения Windows Defender:\n' + binDirectory;
+        lastError = 'Не удалось найти WinDivert64.sys. Проверьте целостность установки.';
         lastErrorCode = 'WINDIVERT_BLOCKED';
         sendLog({ type: 'error', message: lastError });
         strategyProgress = null;
@@ -2632,6 +2590,7 @@ async function runProxyStartAttempt() {
   // is queued once more and accepted — otherwise an ISP that simply cannot be
   // beaten on Discord leaves the user with nothing, YouTube included (#59).
   const queue = [...strategies];
+  const mediaProbe = createMediaProbe();
   const probeFailures = {};
   let bestPartial = null;
   let acceptPartial = false;
@@ -2768,7 +2727,7 @@ async function runProxyStartAttempt() {
 
         // The probes use the local SOCKS port directly. Update system proxy
         // preferences once, when the candidate is ready to carry user traffic.
-        const { outcome, failed } = await testProxyConnection(tpwsPort, timeouts);
+        const { outcome, failed } = await testProxyConnection(tpwsPort, timeouts, mediaProbe);
         tallyFailures(probeFailures, failed);
 
         // The probes above take seconds; the user may have disconnected or quit
@@ -2866,7 +2825,7 @@ async function runProxyStartAttempt() {
         }
 
         // winws is running — test what the DPI bypass actually achieves.
-        const { outcome, failed } = await testDirectConnection(timeouts);
+        const { outcome, failed } = await testDirectConnection(timeouts, mediaProbe);
         tallyFailures(probeFailures, failed);
 
         if (cancelRequested) {
@@ -2874,6 +2833,14 @@ async function runProxyStartAttempt() {
           await terminateChild(child);
           await killStrayWinws();
           break;
+        }
+
+        // A response may arrive after the engine exited. A connection
+        // through the default route cannot validate that strategy.
+        if (generation !== proxyGeneration || spawnError || hasExited(child)) {
+          if (generation === proxyGeneration) proxyProcess = null;
+          sendLog({ type: 'warning', message: strategy.name + ': процесс завершился во время проверки' });
+          continue;
         }
 
         if (isAcceptable(outcome, acceptPartial)) {
@@ -3050,6 +3017,8 @@ async function handleConnectedProcessExit(message) {
 
 // ============= WINDOW & TRAY =============
 
+const { guardWindowZoom } = require('./window-zoom');
+
 function createWindow() {
   const appIconPath = path.join(__dirname, 'icons', 'app-icon.png');
   const windowIcon = fs.existsSync(appIconPath) ? nativeImage.createFromPath(appIconPath) : undefined;
@@ -3076,6 +3045,7 @@ function createWindow() {
     }
   });
 
+  if (process.platform === 'win32') guardWindowZoom(mainWindow);
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
   });

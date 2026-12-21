@@ -4,7 +4,7 @@
 // Moves the upstream pins forward to the newest upstream release, the way a
 // maintainer would by hand:
 //
-//   Windows — Flowseal/zapret-discord-youtube latest release: download the zip,
+//   Windows — latest compatible Flowseal/zapret-discord-youtube release: download the zip,
 //             check it against the SHA-256 GitHub publishes for the asset,
 //             check the archive's bin/ against the tagged source tree, then
 //             rewrite flowseal-bundle.js and re-run sync-flowseal-strategies.js.
@@ -99,6 +99,11 @@ function readZip(buffer) {
 }
 
 function orderWindowsFiles(files) {
+  // The names become JS string literals in the generated bundle manifest.
+  if (files.some((file) => !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:exe|dll|sys|bin)$/.test(file)) ||
+      new Set(files.map((file) => file.toLowerCase())).size !== files.length) {
+    throw new Error('Unexpected or duplicate Flowseal runtime filename');
+  }
   const missingCore = CORE_WINDOWS_FILES.filter((file) => !files.includes(file));
   if (missingCore.length) throw new Error(`Flowseal archive is missing ${missingCore.join(', ')}`);
   return [...CORE_WINDOWS_FILES, ...files.filter((file) => !CORE_WINDOWS_FILES.includes(file)).sort()];
@@ -109,17 +114,49 @@ function replaceOnce(text, pattern, replacement, what) {
   return text.replace(pattern, replacement);
 }
 
+// The current importer and process manager both require winws.exe. Flowseal
+// 2.x uses winws2.exe and external Lua modules. Keep watching the legacy line
+// without stopping the independent tpws check or pinning an incompatible asset.
+function isLegacyRelease(release) {
+  return !release.draft && !release.prerelease && /^1\.\d+\.\d+[a-z]?$/.test(release.tag_name);
+}
+
+async function selectFlowsealRelease(current, loadPage) {
+  if (isLegacyRelease(current)) return current;
+  for (let page = 1; ; page++) {
+    const releases = await loadPage(page);
+    const candidates = releases.filter(isLegacyRelease);
+    if (candidates.length) return candidates.sort((a, b) =>
+      Date.parse(b.published_at) - Date.parse(a.published_at))[0];
+    if (releases.length < 100) return null;
+  }
+}
+
 async function checkFlowseal(work) {
   const bundle = require(bundlePath);
   const pinned = bundle.FLOWSEAL_BUNDLE_VERSION;
-  const latest = await request(`https://api.github.com/repos/${FLOWSEAL_REPO}/releases/latest`);
+  const base = `https://api.github.com/repos/${FLOWSEAL_REPO}/releases`;
+  const current = await request(`${base}/latest`);
+  const latest = await selectFlowsealRelease(current, (page) => request(`${base}?per_page=100&page=${page}`));
+  const result = { name: 'Flowseal 1.x (Windows)', pinned, latest: pinned, changed: false, notes: [] };
+  if (current !== latest) {
+    result.notes.push(`Flowseal ${current.tag_name} requires manual migration. Automatic updates are limited to winws.exe (1.x).`);
+  }
+  if (!latest) {
+    result.notes.push('No compatible stable release found. Keeping the audited pin.');
+    return result;
+  }
   const tag = latest.tag_name;
-  const result = { name: 'Flowseal (Windows)', pinned, latest: tag, changed: false, notes: [] };
+  result.latest = tag;
   if (tag === pinned) return result;
 
   const pinnedRelease = await request(`https://api.github.com/repos/${FLOWSEAL_REPO}/releases/tags/${encodeURIComponent(pinned)}`)
     .catch(() => null);
-  if (pinnedRelease && new Date(latest.published_at) <= new Date(pinnedRelease.published_at)) {
+  if (!Number.isFinite(Date.parse(pinnedRelease?.published_at)) || !Number.isFinite(Date.parse(latest.published_at))) {
+    result.notes.push('Cannot verify release dates. Keeping the audited pin.');
+    return result;
+  }
+  if (new Date(latest.published_at) <= new Date(pinnedRelease.published_at)) {
     result.notes.push(`Upstream "latest" (${tag}) is not newer than the pin (${pinned}); left as is.`);
     return result;
   }
@@ -164,7 +201,7 @@ async function checkFlowseal(work) {
   const releases = await request(`https://api.github.com/repos/${FLOWSEAL_REPO}/releases?per_page=30`);
   const since = pinnedRelease ? new Date(pinnedRelease.published_at) : new Date(0);
   const body = releases
-    .filter((release) => !release.draft && !release.prerelease &&
+    .filter((release) => isLegacyRelease(release) &&
       new Date(release.published_at) > since && new Date(release.published_at) <= new Date(latest.published_at))
     .map((release) => `#### ${release.tag_name}\n\n${(release.body || '').trim()}`)
     .join('\n\n');
@@ -314,7 +351,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+if (require.main === module) main().catch((error) => {
   console.error(error.message);
   process.exitCode = 1;
 });
+
+module.exports = { selectFlowsealRelease, orderWindowsFiles };

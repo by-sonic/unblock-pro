@@ -499,12 +499,12 @@ function updateTimerDisplay() {
 // ============= Service Badges =============
 
 const SERVICE_HINTS = {
-  discord: 'Discord у вашего провайдера поднять не удалось — ни одна стратегия его не открыла. YouTube при этом работает.',
-  youtube: 'YouTube у вашего провайдера поднять не удалось — ни одна стратегия его не открыла. Discord при этом работает.'
+  discord: 'Discord не прошёл проверку. Страница YouTube открывается.',
+  youtube: 'YouTube не прошёл проверку. Discord доступен.'
 };
 
-// `outcome` is absent on older states and on a full connection; both mean "всё
-// работает", so the badges stay as they are.
+// A partial result can mean an unverified media server even when both
+// service checks passed. Only cross out badges for explicit failures.
 function showServiceBadges(outcome) {
   if (outcome && outcome.targetUrl) {
     serviceBadges.style.display = 'none';
@@ -519,8 +519,14 @@ function showServiceBadges(outcome) {
   badgeYoutube.classList.toggle('is-blocked', services.youtube === false);
 
   const blocked = Object.keys(SERVICE_HINTS).filter((name) => services[name] === false);
-  if (blocked.length === 1) {
-    partialNote.textContent = SERVICE_HINTS[blocked[0]];
+  const notes = blocked.map((name) => SERVICE_HINTS[name]);
+  if (outcome?.media === 'unknown') {
+    if (services.youtube && services.discord) notes.push('Страница YouTube и Discord доступны.');
+    notes.push('Видеосервер YouTube не проверен.');
+  }
+  if (outcome?.media === 'failed') notes.push('Проверка видеосервера YouTube не прошла.');
+  if (notes.length) {
+    partialNote.textContent = notes.join(' ');
     partialNote.style.display = 'block';
   } else {
     partialNote.style.display = 'none';

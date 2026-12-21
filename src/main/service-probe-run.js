@@ -20,12 +20,14 @@ const { endpointsByService, probeLabel } = require('./connectivity-probes');
 const { SERVICES, buildOutcome } = require('./strategy-outcome');
 const { normalizeTargetUrl, buildTargetOutcome } = require('./custom-target');
 
-async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = () => false, discordExtra = null, log = () => {} }) {
+async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = () => false, youtubeExtra = null, discordExtra = null, log = () => {} }) {
   if (targetUrl) {
     const url = normalizeTargetUrl(targetUrl);
     const passed = !shouldAbort() && await full(url);
     return { outcome: buildTargetOutcome(url, passed && !shouldAbort()), failed: passed ? [] : ['Выбранный сайт'] };
   }
+  const cancelled = () => ({ outcome: buildOutcome(), failed: [] });
+  if (shouldAbort()) return cancelled();
   const failed = [];
   const alive = {};
 
@@ -48,6 +50,7 @@ async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = ()
 
   const remaining = endpointsByService('full');
   for (const service of SERVICES) {
+    if (shouldAbort()) return cancelled();
     if (!alive[service]) continue;
     const urls = remaining[service] || [];
     const results = await Promise.all(urls.map((url) => full(url)));
@@ -56,8 +59,18 @@ async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = ()
     if (bad.length > 0) alive[service] = false;
   }
 
+  let media;
+  if (alive.youtube && youtubeExtra && !shouldAbort()) {
+    media = await youtubeExtra();
+    if (media === 'failed') {
+      alive.youtube = false;
+      failed.push('YouTube CDN (rr*.googlevideo.com)');
+    }
+  }
+
   // Without the gateway WebSocket the Discord app never leaves "Проблемы с
   // подключением", so it decides the Discord verdict even when HTTP passed.
+  if (shouldAbort()) return cancelled();
   if (alive.discord && discordExtra) {
     if (!await discordExtra()) {
       failed.push('Discord gateway (WebSocket)');
@@ -65,11 +78,12 @@ async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = ()
     }
   }
 
+  if (shouldAbort()) return cancelled();
   if (failed.length > 0) {
     log({ type: 'warning', message: `Не прошли проверку: ${failed.join(', ')}` });
   }
 
-  return { outcome: buildOutcome(alive), failed };
+  return { outcome: buildOutcome(alive, media), failed };
 }
 
 module.exports = { runServiceProbes };

@@ -67,9 +67,8 @@ const PROBE_RULES = Object.freeze([
     tier: 'screen',  // 404 + empty body, a few bytes
     url: 'https://redirector.googlevideo.com/',
     label: 'YouTube video (googlevideo)',
-    // This host has no index document — 404 is the healthy answer and proves the
-    // video-delivery path is reachable end to end. A 200 means something
-    // answered on its behalf.
+    // A 404 here only verifies the redirector. The selected CDN can still
+    // be unreachable, so youtube-media.js checks it separately.
     statuses: Object.freeze([204, 404]),
     rejectBodyPattern: BLOCK_NOTICE_PATTERN
   }),
