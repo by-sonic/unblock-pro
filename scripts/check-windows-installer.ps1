@@ -71,18 +71,23 @@ function Get-AutostartTasks {
   Get-ScheduledTask -TaskPath '\UnblockPro\' -ErrorAction SilentlyContinue
 }
 
-# The installed app itself applies the saved switch when it starts.
+# The installed app itself applies the saved switch when it starts. The runner's
+# administrator token is not split by UAC, and with it Chromium cannot start its
+# sandboxed processes and the app exits at once, hence --no-sandbox here only.
 function Invoke-AppWithAutostart([bool]$enabled) {
   $settings = Join-Path $env:APPDATA 'unblock-pro\settings.json'
   New-Item -ItemType Directory -Force (Split-Path -Parent $settings) | Out-Null
   $json = @{ autoStart = $enabled; autoConnect = $false; autoUpdate = $false; selectedStrategy = 'auto' } | ConvertTo-Json
   [IO.File]::WriteAllText($settings, $json)
-  Start-Process -FilePath $exe
+  Start-Process -FilePath $exe -ArgumentList '--no-sandbox'
   try {
     $deadline = (Get-Date).AddSeconds(90)
     while ((@(Get-AutostartTasks).Count -gt 0) -ne $enabled -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
     $tasks = @(Get-AutostartTasks)
-    if (($tasks.Count -gt 0) -ne $enabled) { throw "Autostart $enabled left $($tasks.Count) scheduled tasks" }
+    if (($tasks.Count -gt 0) -ne $enabled) {
+      Get-Content (Join-Path $env:APPDATA 'unblock-pro\unblockpro.log') -Encoding utf8 -Tail 20 -ErrorAction SilentlyContinue | Write-Host
+      throw "Autostart $enabled left $($tasks.Count) scheduled tasks"
+    }
   } finally {
     Get-Process -Name 'UnblockPro' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 3
