@@ -20,11 +20,17 @@ const { endpointsByService, probeLabel } = require('./connectivity-probes');
 const { SERVICES, buildOutcome } = require('./strategy-outcome');
 const { normalizeTargetUrl, buildTargetOutcome } = require('./custom-target');
 
-async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = () => false, youtubeExtra = null, discordExtra = null, log = () => {} }) {
+async function runServiceProbes({ screen, full, targetUrl = '', shouldAbort = () => false, youtubeExtra = null, discordExtra = null, targetReason = () => null, log = () => {} }) {
   if (targetUrl) {
     const url = normalizeTargetUrl(targetUrl);
     const passed = !shouldAbort() && await full(url);
-    return { outcome: buildTargetOutcome(url, passed && !shouldAbort()), failed: passed ? [] : ['Выбранный сайт'] };
+    if (passed || shouldAbort()) return { outcome: buildTargetOutcome(url, passed && !shouldAbort()), failed: [] };
+    // The address itself stays out of the log, the reason must not: without it
+    // a DNS failure looked like 51 strategies that do not work (#46).
+    const reason = targetReason();
+    const failed = [reason ? `Выбранный сайт (${reason})` : 'Выбранный сайт'];
+    log({ type: 'warning', message: `Не прошли проверку: ${failed[0]}` });
+    return { outcome: buildTargetOutcome(url, false), failed };
   }
   const cancelled = () => ({ outcome: buildOutcome(), failed: [] });
   if (shouldAbort()) return cancelled();

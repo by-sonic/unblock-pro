@@ -9,6 +9,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { pipeline } = require('node:stream');
 const { test } = require('node:test');
+const { describeCurlFailure } = require('../src/main/connectivity-probes');
 
 // Execute the production functions with OS/Electron dependencies replaced.
 // No app boot, elevation, processes, or machine network settings are involved.
@@ -152,13 +153,14 @@ test('a probe can never bypass the strategy through NO_PROXY or a personal .curl
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.writeFileSync(path.join(home, '.curlrc'), 'noproxy = "*"\n');
   const context = loadFunctions(['readBodySample', 'testSingleConnection'], {
-    fs, path, process, Buffer, probeCounter: 0, BODY_SAMPLE_BYTES: 1024,
+    fs, path, process, Buffer, probeCounter: 0, BODY_SAMPLE_BYTES: 1024, lastProbeFailure: null, describeCurlFailure,
     app: { getPath: () => home }, probeRequest: () => ({}), validateProbe: (_url, status) => status === 200,
     execFile: (file, args, options, done) => execFile(file, args,
       { ...options, env: { ...process.env, HOME: home, CURL_HOME: home, NO_PROXY: '*', no_proxy: '*' } }, done)
   });
   // Nothing listens on port 9: only a request that skipped the proxy can pass.
   assert.equal(await context.testSingleConnection(9, 3, `http://127.0.0.1:${server.address().port}/`), false);
+  assert.equal(context.lastProbeFailure, 'локальный прокси не отвечает', 'the reason is kept for the log');
 });
 
 function statusContext(overrides) {

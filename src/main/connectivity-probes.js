@@ -211,6 +211,23 @@ function validateProbe(url, status, body = '', bodyHex = '') {
   return true;
 }
 
+// Why curl did not get a page, in words a user can act on.
+const CURL_FAILURES = Object.freeze({
+  5: 'адрес не найден или недоступен',
+  6: 'адрес не найден или недоступен',
+  7: 'локальный прокси не отвечает',
+  28: 'нет ответа вовремя',
+  35: 'соединение оборвано',
+  52: 'соединение оборвано',
+  56: 'соединение оборвано',
+  60: 'чужой сертификат, похоже на подмену адреса',
+  97: 'адрес не найден или недоступен'
+});
+
+function describeCurlFailure(code) {
+  return CURL_FAILURES[code] || (code ? `ошибка curl ${code}` : null);
+}
+
 function probeLabel(url) {
   const rule = RULES_BY_URL.get(url);
   return rule ? rule.label : url;
@@ -344,6 +361,7 @@ module.exports = {
   REQUIRED_DISCORD_ENDPOINTS,
   REQUIRED_YOUTUBE_ENDPOINTS,
   buildPowerShellProbeScript,
+  describeCurlFailure,
   YOUTUBE_VIDEO_VOLUME_URL,
   endpointsByService,
   probeKind,

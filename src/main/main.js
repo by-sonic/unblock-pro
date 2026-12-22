@@ -46,7 +46,7 @@ const { buildMirrorUrls } = require('./mirror-urls');
 const { buildStrategySweepBatch, parseSweepResult } = require('./windows-batch');
 const { runServiceProbes } = require('./service-probe-run');
 const { createMediaProbe } = require('./youtube-media');
-const { normalizeTargetUrl, buildTargetOutcome, includeTargetInLists } = require('./custom-target');
+const { normalizeTargetUrl, buildTargetOutcome, includeTargetInLists, targetHost } = require('./custom-target');
 const { HOSTS_DATA } = require('./hosts-data');
 const { legacyBlockData } = require('./hosts-legacy');
 const { TPWS_PATCHES, ZAPRET_MACOS_ARCHIVE_URL, ZAPRET_MACOS_COMMIT } = require('./zapret-source');
@@ -55,6 +55,7 @@ const {
   PROBE_TIMEOUTS,
   PATIENT_TIMEOUTS,
   buildPowerShellProbeScript,
+  describeCurlFailure,
   probeRequest,
   validateProbe
 } = require('./connectivity-probes');
@@ -95,6 +96,9 @@ let proxyProcess = null;
 let proxyGeneration = 0;
 // Makes probe temp-file names unique across concurrent probes.
 let probeCounter = 0;
+// What stopped the latest SOCKS probe. Read right after a custom target, which
+// is probed alone.
+let lastProbeFailure = null;
 // A strategy search owns the bypass process, the SOCKS port and the system proxy
 // for minutes at a time. Two searches running at once fight over all three: each
 // kills the other's process and can credit a strategy for traffic the other one
@@ -1938,8 +1942,10 @@ function testSingleConnection(port, timeoutSec, url) {
       ],
       { timeout: (timeoutSec + 8) * 1000 },
       (error, stdout) => {
+        lastProbeFailure = error ? describeCurlFailure(error.killed ? 28 : error.code) : null;
         if (error) { cleanup(); resolve(false); return; }
         const status = parseInt(String(stdout).trim(), 10);
+        lastProbeFailure = `ответ сайта HTTP ${status}`;
         const body = readBodySample(bodyFile);
         cleanup();
         if (!Number.isFinite(status)) { resolve(false); return; }
@@ -1958,6 +1964,7 @@ async function testProxyConnection(port = tpwsPort, timeouts = PROBE_TIMEOUTS, m
     full: (url) => testSingleConnection(port, fullTimeoutSec, url),
     youtubeExtra: () => mediaProbe({ port, seconds: screenTimeoutSec, pageSeconds: fullTimeoutSec, shouldAbort: () => cancelRequested }),
     discordExtra: async () => (await probeGateway({ port, timeoutMs: fullTimeoutSec * 1000 })).ok,
+    targetReason: () => lastProbeFailure,
     log: sendLog
   });
 }
@@ -2478,17 +2485,18 @@ async function runProxyStartAttempt() {
     if (cancelRequested) return { success: false, error: 'Отменено' };
     if (!runCheck.ok) return await failMacRuntime(runCheck.reason);
 
-    // A custom target can be a private name. Keep it on the system resolver.
-    const servers = activeTargetUrl ? null : await selectFallbackDns();
+    // For a custom target only its own name matters. A private name stays on the
+    // system resolver: public servers do not know it and fail the check.
+    const servers = await selectFallbackDns(activeTargetUrl ? { hosts: [targetHost(activeTargetUrl)] } : {});
     if (cancelRequested) return { success: false, error: 'Отменено' };
     if (servers?.length) {
       const dnsSettings = macNetworkSettings.setDns(services, { servers, automaticOnly: true });
       if (dnsSettings.changed) sendLog({ type: 'info', message: `Временно включены резервные DNS (${servers.join(', ')})` });
       if (dnsSettings.applied < services.length) {
-        sendLog({ type: 'warning', message: 'На части сетевых служб DNS остался без изменений. Настройки DNS, заданные вручную, сохраняются.' });
+        sendLog({ type: 'warning', message: 'Системный DNS не находит нужные сайты или подменяет адреса, но на части сетевых служб оставлен как есть: серверы, заданные вручную, приложение не меняет. Проверьте DNS в настройках сети.' });
       }
     } else if (servers) {
-      sendLog({ type: 'warning', message: 'DNS не разрешил часть имён. Резервные серверы не прошли проверку, настройки сохранены.' });
+      sendLog({ type: 'warning', message: 'Системный DNS не находит нужные сайты или подменяет адреса. Резервные серверы тоже не подошли, настройки сохранены.' });
     } else {
       sendLog({ type: 'info', message: 'Используется системный DNS без изменений' });
     }
@@ -2957,6 +2965,9 @@ async function runProxyStartAttempt() {
   lastError = tally
     ? `Ни одна стратегия не сработала. Чаще всего не проходило: ${tally}`
     : 'Ни одна стратегия не сработала. Попробуйте позже или обратитесь в поддержку';
+  if (activeTargetUrl) {
+    lastError += '. Проверялся только сайт из поля «Сайт для подбора». Чтобы подобрать стратегию для YouTube и Discord, очистите это поле.';
+  }
   lastErrorCode = 'ALL_STRATEGIES_FAILED';
   strategyProgress = null;
   sendLog({ type: 'error', message: `Все ${totalStrategies} стратегий не сработали` });
