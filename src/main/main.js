@@ -22,6 +22,7 @@ const {
 const { copyFileResilient } = require('./safe-copy');
 const { inspectProtectedWindowsRuntime, systemPowerShellPath } = require('./windows-protected-runtime');
 const { setWindowsAutostart } = require('./windows-autostart');
+const { relaunchElevated, shouldStartHere } = require('./windows-elevation');
 const { runMacCleanup, runMacConnect } = require('./macos-cleanup');
 const { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns } = require('./mac-network-settings');
 const { createPfSession } = require('./mac-pf-session');
@@ -3731,12 +3732,33 @@ ipcMain.handle('set-custom-domains', (event, { include, exclude }) => {
   return { success: true };
 });
 
+// ============= WINDOWS ADMINISTRATOR RIGHTS =============
+
+// The installer lets only administrators write to the installed files.
+function canWriteInstalledFiles() {
+  try {
+    fs.closeSync(fs.openSync(path.join(process.resourcesPath, 'uninstall-clean-hosts.ps1'), 'r+'));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+const startHere = shouldStartHere({
+  platform: process.platform,
+  isPackaged: app.isPackaged,
+  argv: process.argv,
+  canWriteInstalledFiles,
+  isRunningAsAdmin,
+  relaunch: () => relaunchElevated({ executablePath: process.execPath })
+});
+
 // ============= SINGLE INSTANCE LOCK =============
 // MUST be checked BEFORE any app.whenReady() or event handlers are registered.
 // Otherwise app.quit() races with already-queued callbacks and the window
 // briefly appears then disappears.
 
-const gotTheLock = app.requestSingleInstanceLock();
+const gotTheLock = startHere && app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
   app.quit();
