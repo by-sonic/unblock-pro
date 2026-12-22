@@ -46,6 +46,9 @@ try {
   $process = Start-Process $setup.FullName '/S' -Wait -PassThru
   "$($setup.Name) exited with $($process.ExitCode)"
   if ($process.ExitCode -ne 0) { throw 'install failed' }
+  $link = (New-Object -ComObject WScript.Shell).CreateShortcut('C:\u.lnk')
+  $link.TargetPath = Join-Path $env:ProgramFiles 'UnblockPro\UnblockPro.exe'
+  $link.Save()
   Set-Content "$work\user.txt" $user -NoNewline -Encoding ascii
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $oem\verify.ps1"
   $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest

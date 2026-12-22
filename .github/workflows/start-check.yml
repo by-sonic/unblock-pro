@@ -52,7 +52,7 @@ jobs:
             sleep 2
             if [ -f results/setup.txt ] && [ ! -f shown ]; then cat results/setup.txt; touch shown; fi
             if [ -f results/host.txt ]; then
-              read -r verb rest <<< "$(tr -cd 'a-z0-9 ' < results/host.txt)" || true; rm -f results/host.txt
+              read -r verb rest <<< "$(tr -cd 'a-z0-9 _-' < results/host.txt)" || true; rm -f results/host.txt
               if [ "$verb" = shot ]; then shot "$rest" || true; fi
               if [ "$verb" = press ]; then for key in $rest; do echo "sendkey $key"; done | hmp || true; fi
             fi

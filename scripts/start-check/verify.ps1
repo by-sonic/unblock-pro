@@ -50,6 +50,16 @@ function Open-AsUser([string]$name, [string]$program, [string]$arguments) {
   $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$user" -LogonType Interactive -RunLevel Limited
   Register-ScheduledTask 'start-check-open' -Action (New-ScheduledTaskAction -Execute $program -Argument $arguments) -Principal $principal -Force | Out-Null
   Start-ScheduledTask 'start-check-open'
+  Watch-Open $name
+}
+# The user opens the shortcut from the Run dialog, on the keyboard. Only a real
+# keystroke gives the app the foreground, and with it the UAC prompt.
+function Open-ByKeyboard([string]$name) {
+  Ask-Host 'press meta_l-r'
+  Ask-Host 'press c shift-semicolon backslash u dot l n k ret'
+  Watch-Open $name
+}
+function Watch-Open([string]$name) {
   $prompt = $false; $renderer = $null
   $deadline = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $deadline -and -not $renderer -and -not $prompt) {
@@ -69,15 +79,16 @@ try {
   while (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { if ((Get-Date) -gt $deadline) { throw 'nobody signed in' }; Start-Sleep -Seconds 2 }
   Start-Sleep -Seconds 20
   Record 'desktopToken' ([Token]::Of((Get-Process explorer | Select-Object -First 1).Id))
-  Open-AsUser 'opened' 'explorer.exe' "`"$exe`""
+  if ($scenario -eq 'standard') { Open-ByKeyboard 'opened' } else { Open-AsUser 'opened' 'explorer.exe' "`"$exe`"" }
   if ($scenario -eq 'standard') {
     # A real "No": Esc on the prompt. The app must not stay behind.
     Ask-Host 'press esc'
     Start-Sleep -Seconds 10
+    Ask-Host 'shot declined'
     Record 'afterDecline' ([ordered]@{ prompt = [bool](Get-Process consent -ErrorAction SilentlyContinue); processes = @(Get-App).Count })
     Close-App
     # And a real "Yes" with the test password vm-setup.ps1 gave the administrator.
-    Open-AsUser 'again' 'explorer.exe' "`"$exe`""
+    Open-ByKeyboard 'again'
     Ask-Host 'press s t a r t c h e c k 1 ret'
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline -and -not (Get-App | Where-Object { $_.CommandLine -match '--type=renderer' })) { Start-Sleep -Seconds 1 }
