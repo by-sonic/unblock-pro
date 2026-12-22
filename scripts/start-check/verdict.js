@@ -20,8 +20,9 @@ assert.deepEqual([r.enableLUA, r.desktopToken], conditions[r.scenario]);
 if (r.scenario === 'standard') {
   assert.equal(r.opened.prompt, true);
   assert.deepEqual(list(r.opened.children), []);
-  assert.equal(r.afterPromptEnded.children, 0);
-  assert.equal(r.afterPromptEnded.processes, 0);
+  assert.deepEqual([r.afterDecline.prompt, r.afterDecline.processes], [false, 0]);
+  assert.equal(r.approved.prompt, false);
+  runs(r.approved, '--elevated-relaunch type=Full elevated=1');
 } else {
   const token = r.scenario === 'split-token' ? 'type=Full elevated=1' : 'type=Default elevated=1';
   runs(r.opened, token);

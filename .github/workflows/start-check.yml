@@ -1,5 +1,6 @@
-# TEMPORARY, test branch only: never merge. Builds the installer and opens the
-# installed app under every kind of token a Windows user can sign in with.
+# TEMPORARY, test branch only: never merge. Opens the installed app as a user
+# without administrator rights and answers the UAC prompt both ways. The setup
+# comes from run 50985632862, which built the same application code.
 name: Elevated start check
 
 on:
@@ -8,83 +9,27 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-      - run: npm ci
-      - run: npm test
-      - name: Bundle audited Flowseal runtime
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force 'bin\win32' | Out-Null
-          $bundle = node -e "const b=require('./src/main/flowseal-bundle'); console.log(JSON.stringify({version:b.FLOWSEAL_BUNDLE_VERSION,url:b.FLOWSEAL_BUNDLE_URL,sha256:b.FLOWSEAL_BUNDLE_SHA256}))" | ConvertFrom-Json
-          $archive = Join-Path $env:RUNNER_TEMP 'flowseal.zip'
-          $extract = Join-Path $env:RUNNER_TEMP 'flowseal'
-          Invoke-WebRequest -Uri $bundle.url -OutFile $archive
-          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($hash -ne $bundle.sha256) { throw "Flowseal checksum mismatch: $hash" }
-          Expand-Archive -Path $archive -DestinationPath $extract
-          Copy-Item -Path "$extract\zapret-discord-youtube-$($bundle.version)\bin\*" -Destination 'bin\win32' -Recurse
-          Set-Content -Path 'bin\win32\flowseal-bundle-version.txt' -Value $bundle.version -NoNewline
-      - run: npm run build:win -- --publish never
-      - uses: actions/upload-artifact@v4
-        with:
-          name: start-check-setup
-          path: dist/*-win-setup.exe
-          retention-days: 3
-
-  installer:
-    needs: [build]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: start-check-setup
-          path: new
-      - name: The released version must fail the start check
-        shell: pwsh
-        run: |
-          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D old
-          $message = ''
-          try { ./scripts/check-windows-installer.ps1 -Setup (Get-ChildItem old\*.exe).FullName } catch { $message = "$_" }
-          "2.0.35: $message"
-          if ($message -ne 'The installed app exited right after the start') { throw 'the check does not catch the bug' }
-      - name: The fixed version must pass it, installed over the released one
-        shell: pwsh
-        run: ./scripts/check-windows-installer.ps1 -Setup (Get-ChildItem new\*.exe).FullName -PreviousSetup (Get-ChildItem old\*.exe).FullName
-
   vm:
-    needs: [build]
     strategy:
       fail-fast: false
       matrix:
-        scenario: [uac-off, administrator, split-token, standard]
+        scenario: [standard]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       IMAGE: dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: start-check-setup
-          path: oem
       - name: Prepare the VM files
         run: |
           test -c /dev/kvm
+          gh run download 50985632862 -R "${{ github.repository }}" -n start-check-setup -D oem
           sudo rm -rf /usr/local/.ghcup /usr/local/lib/android /usr/local/share/boost \
             /usr/local/share/chromium /usr/local/share/powershell /usr/share/dotnet \
             /usr/share/swift /opt/az /opt/ghc /opt/google /opt/microsoft /opt/pipx
@@ -99,15 +44,17 @@ jobs:
         run: |
           docker run --detach --name windows --device /dev/kvm --device /dev/net/tun \
             --cap-add NET_ADMIN --stop-timeout 120 \
-            --env VERSION=11l --env RAM_SIZE=8G --env CPU_CORES=4 --env DISK_SIZE=64G \
+            --env VERSION=11l --env RAM_SIZE=8G --env CPU_CORES=4 --env DISK_SIZE=64G --env MONITOR=4444 \
             --volume "$PWD/oem:/oem:ro" --volume "$PWD/storage:/storage" "$IMAGE"
-          for _ in $(seq 1 1500); do
+          hmp() { docker exec -i windows nc -q 1 -w 3 localhost 4444 > /dev/null; }
+          shot() { echo "screendump /storage/$1.png -f png" | hmp; sleep 1; sudo cp "storage/$1.png" results/; }
+          for _ in $(seq 1 750); do
             sleep 2
             if [ -f results/setup.txt ] && [ ! -f shown ]; then cat results/setup.txt; touch shown; fi
-            if [ -f results/shot.txt ]; then
-              shot=$(tr -cd 'a-z' < results/shot.txt); rm -f results/shot.txt
-              docker exec windows bash -c "echo 'screendump /storage/$shot.png -f png' | nc -q 1 -w 2 localhost 7100" > /dev/null || true
-              sudo cp "storage/$shot.png" results/ || true
+            if [ -f results/host.txt ]; then
+              read -r verb rest <<< "$(tr -cd 'a-z0-9 ' < results/host.txt)" || true; rm -f results/host.txt
+              if [ "$verb" = shot ]; then shot "$rest" || true; fi
+              if [ "$verb" = press ]; then for key in $rest; do echo "sendkey $key"; done | hmp || true; fi
             fi
             if [ -f results/result.json ]; then
               sleep 1; cat results/result.json
@@ -115,6 +62,7 @@ jobs:
             fi
             if [ -z "$(docker ps -q -f name=windows)" ]; then echo 'the VM stopped'; exit 1; fi
           done
+          shot timeout || true
           echo 'timed out'; exit 1
       - if: failure()
         run: docker logs --tail 40 windows 2>&1 || true

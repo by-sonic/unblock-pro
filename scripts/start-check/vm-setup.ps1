@@ -30,6 +30,8 @@ try {
     } else {
       $account = New-LocalUser -Name 'plain' -Password $secret
       Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+      # Typed into the UAC prompt by the host; exists only in this VM.
+      Set-LocalUser 'Docker' -Password (ConvertTo-SecureString 'startcheck1' -AsPlainText -Force)
     }
     $user = $account.Name
     $logon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'

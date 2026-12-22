@@ -28,10 +28,18 @@ public static class Token {
 }
 '@
 function Get-App { @(Get-CimInstance Win32_Process -Filter "Name='UnblockPro.exe'") }
-function Shot([string]$name) {
-  Set-Content "$work\shot.txt" $name -NoNewline -Encoding ascii
-  Send 'shot.txt'
+# The host owns the screen and the keyboard: "shot <name>" or "press <keys>".
+function Ask-Host([string]$request) {
+  Set-Content "$work\host.txt" $request -NoNewline -Encoding ascii
+  Send 'host.txt'
   Start-Sleep -Seconds 8
+}
+function Get-Facts([bool]$prompt) {
+  $all = Get-App
+  $facts = [ordered]@{ prompt = $prompt; children = @($all | ForEach-Object { if ($_.CommandLine -match '--type=([\w-]+)') { $Matches[1] } } | Sort-Object) }
+  $facts.sandboxOff = [bool]($all | Where-Object { $_.CommandLine -match '--no-sandbox' })
+  $facts.main = @($all | Where-Object { $_.CommandLine -notmatch '--type=' } | ForEach-Object { ($_.CommandLine -replace '^"[^"]*"\s*', '') + ' ' + [Token]::Of($_.ProcessId) })
+  return $facts
 }
 function Close-App {
   Get-Process UnblockPro -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -50,12 +58,8 @@ function Open-AsUser([string]$name, [string]$program, [string]$arguments) {
     $renderer = Get-App | Where-Object { $_.CommandLine -match '--type=renderer' } | Select-Object -First 1
   }
   Start-Sleep -Seconds 6
-  Shot $name
-  $all = Get-App
-  $facts = [ordered]@{ prompt = $prompt; children = @($all | ForEach-Object { if ($_.CommandLine -match '--type=([\w-]+)') { $Matches[1] } } | Sort-Object) }
-  $facts.sandboxOff = [bool]($all | Where-Object { $_.CommandLine -match '--no-sandbox' })
-  $facts.main = @($all | Where-Object { $_.CommandLine -notmatch '--type=' } | ForEach-Object { ($_.CommandLine -replace '^"[^"]*"\s*', '') + ' ' + [Token]::Of($_.ProcessId) })
-  Record $name $facts
+  Ask-Host "shot $name"
+  Record $name (Get-Facts $prompt)
 }
 try {
   $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
@@ -67,10 +71,19 @@ try {
   Record 'desktopToken' ([Token]::Of((Get-Process explorer | Select-Object -First 1).Id))
   Open-AsUser 'opened' 'explorer.exe' "`"$exe`""
   if ($scenario -eq 'standard') {
-    # Ends the prompt without an answer; the app must not stay behind.
-    Get-Process consent -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Seconds 15
-    Record 'afterPromptEnded' ([ordered]@{ processes = @(Get-App).Count; children = @(Get-App | Where-Object { $_.CommandLine -match '--type=' }).Count })
+    # A real "No": Esc on the prompt. The app must not stay behind.
+    Ask-Host 'press esc'
+    Start-Sleep -Seconds 10
+    Record 'afterDecline' ([ordered]@{ prompt = [bool](Get-Process consent -ErrorAction SilentlyContinue); processes = @(Get-App).Count })
+    Close-App
+    # And a real "Yes" with the test password vm-setup.ps1 gave the administrator.
+    Open-AsUser 'again' 'explorer.exe' "`"$exe`""
+    Ask-Host 'press s t a r t c h e c k 1 ret'
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not (Get-App | Where-Object { $_.CommandLine -match '--type=renderer' })) { Start-Sleep -Seconds 1 }
+    Start-Sleep -Seconds 6
+    Ask-Host 'shot approved'
+    Record 'approved' (Get-Facts ([bool](Get-Process consent -ErrorAction SilentlyContinue)))
   }
   Close-App
   if ($scenario -eq 'split-token') {
