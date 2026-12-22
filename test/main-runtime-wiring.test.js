@@ -46,8 +46,8 @@ test('development strategy assembly retains its writable runtime and pattern gen
 });
 
 test('concurrent stop requests share one privileged cleanup and permit a later retry', async () => {
-  const start = mainSource.indexOf('function stopProxy()');
-  const end = mainSource.indexOf('\nasync function performStopProxy()', start);
+  const start = mainSource.indexOf('function stopProxy(');
+  const end = mainSource.indexOf('\nasync function performStopProxy(', start);
   assert.ok(start >= 0 && end > start);
   let calls = 0;
   let finish;
@@ -98,14 +98,14 @@ test('normal quit waits for cleanup and stays open on a failed cleanup', async (
 function startLifecycle(overrides = {}) {
   const start = mainSource.indexOf('async function startProxy()');
   const end = mainSource.indexOf('\nasync function runProxyStartAttempt()', start);
-  const stopStart = mainSource.indexOf('function stopProxy()');
-  const stopEnd = mainSource.indexOf('\nasync function performStopProxy()', stopStart);
+  const stopStart = mainSource.indexOf('function stopProxy(');
+  const stopEnd = mainSource.indexOf('\nasync function performStopProxy(', stopStart);
   assert.ok(start >= 0 && end > start && stopStart >= 0 && stopEnd > stopStart);
   const context = vm.createContext({
     stopPromise: null, cleanupFailed: false, isSearching: false, searchCompletion: null,
     quitRequested: false, quicBlockEnabled: false, pfEnableToken: null, macNetworkSettings: null,
     isConnected: false, cancelRequested: false, activeTargetUrl: '', lastError: null, lastErrorCode: null,
-    updateTrayMenu: () => {}, sendStatus: () => {}, sendLog: () => {},
+    updateTrayMenu: () => {}, sendStatus: () => {}, sendLog: () => {}, prepareHostsRemoval: () => null,
     loadSettings: () => ({}), normalizeTargetUrl: (value) => value,
     tpwsPort: 1080, resolveProxyPort: (value) => value || 1080,
     runProxyStartAttempt: () => assert.fail('unexpected new search'),
@@ -207,6 +207,19 @@ test('an early failed search restores already-applied network changes even witho
   assert.equal(cleaned, 1);
   assert.equal(context.lastErrorCode, 'PORT_IN_USE');
   assert.equal(pending, false);
+});
+
+test('a failed start takes back the hosts block even when pf was never loaded', async () => {
+  // Windows never sets the pf flags, and on macOS the pf step can fail alone.
+  let block = null;
+  let cleaned = 0;
+  const context = startLifecycle({
+    prepareHostsRemoval: () => block,
+    runProxyStartAttempt: async () => { block = { next: '' }; return { success: false, error: 'driver missing' }; },
+    performStopProxy: async () => { cleaned++; block = null; return { success: true }; }
+  });
+  await context.startProxy();
+  assert.equal(cleaned, 1);
 });
 
 test('quit prevents a new start both immediately and after an already-pending cleanup', async () => {

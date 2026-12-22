@@ -15,7 +15,7 @@ const {
   FLOWSEAL_REQUIRED_WINDOWS_FILES
 } = require('../src/main/flowseal-bundle');
 const { isMachOBinary } = require('../src/main/binary-format');
-const { ZAPRET_MACOS_COMMIT } = require('../src/main/zapret-source');
+const { TPWS_PATCHES, ZAPRET_MACOS_COMMIT } = require('../src/main/zapret-source');
 
 const repoRoot = path.join(__dirname, '..');
 const binRoot = path.join(repoRoot, 'bin');
@@ -90,6 +90,10 @@ function buildMacRuntime() {
     stdio: 'inherit'
   });
   execFileSync('git', ['checkout', '--detach', 'FETCH_HEAD'], { cwd: source, stdio: 'inherit' });
+  // Same patches as CI and the in-app build: without them Firefox fails (#81).
+  for (const file of TPWS_PATCHES) {
+    execFileSync('patch', ['-p1', '--forward'], { cwd: source, input: fs.readFileSync(file), stdio: ['pipe', 'inherit', 'inherit'] });
+  }
   execFileSync('make', ['-C', path.join(source, 'tpws'), 'mac'], {
     stdio: 'inherit',
     env: { ...process.env, OPTIMIZE: '-O2' }

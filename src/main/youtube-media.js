@@ -59,17 +59,21 @@ function createMediaProbe(request = (url, seconds, port) =>
   // Avoid pinning a consent page to the whole sweep. Bound repeated page
   // downloads on networks where the address can never be discovered.
   let attemptsLeft = 3;
-  return async ({ port, seconds, shouldAbort }) => {
+  // The watch page is ~1.35 MB, so it needs the time of a page download. The
+  // CDN check after it is a bare handshake and keeps the short timeout.
+  const probe = async ({ port, seconds, pageSeconds = seconds, shouldAbort }) => {
     if (shouldAbort()) return 'unknown';
     if (!endpoint && attemptsLeft > 0) {
       attemptsLeft--;
-      const page = await request(WATCH_PAGE, seconds, port);
+      const page = await request(WATCH_PAGE, pageSeconds, port);
       if (page?.status === 200) endpoint = mediaEndpoint(page.body);
     }
     if (!endpoint || shouldAbort()) return 'unknown';
     const response = await request(endpoint, seconds, port);
     return response?.status === 204 ? 'reachable' : 'failed';
   };
+  probe.exhausted = () => !endpoint && attemptsLeft <= 0;
+  return probe;
 }
 
 module.exports = { createMediaProbe, mediaEndpoint, WATCH_PAGE };

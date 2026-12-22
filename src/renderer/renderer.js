@@ -111,7 +111,8 @@ const ERROR_TITLES = {
   'PORT_IN_USE': 'Порт занят',
   'NETWORK_UNAVAILABLE': 'Нет сети',
   'ALREADY_RUNNING': 'Уже подключено',
-  'RUNTIME_INTEGRITY': 'Файлы движка изменены'
+  'RUNTIME_INTEGRITY': 'Файлы движка изменены',
+  'CLEANUP_FAILED': 'Очистка не завершена'
 };
 
 // Initialize
@@ -672,23 +673,28 @@ async function handleConnectClick() {
 
 // ============= Auto-update handlers =============
 
+const RELEASES_URL = 'https://github.com/by-sonic/unblock-pro/releases/latest';
 let updateDownloadedVersion = null;
 let manualUpdateUrl = null;
+
+// Leaves the user a way out when the app cannot update itself.
+function offerManualUpdate(text, url = RELEASES_URL) {
+  manualUpdateUrl = url;
+  updateBanner.style.display = 'flex';
+  updateBanner.classList.remove('downloading');
+  updateText.textContent = text;
+  updateBtn.textContent = 'Скачать';
+  updateBtn.style.display = 'block';
+  updateBtn.disabled = false;
+  updateBtn.title = 'Открыть страницу релиза';
+}
 
 function handleUpdateStatus(data) {
   const { status, version } = data;
   
   switch (status) {
     case 'manual-available':
-      updateDownloadedVersion = version;
-      manualUpdateUrl = 'https://github.com/by-sonic/unblock-pro/releases/latest';
-      updateBanner.style.display = 'flex';
-      updateBanner.classList.remove('downloading');
-      updateText.textContent = `Доступно обновление v${version}`;
-      updateBtn.textContent = 'Скачать';
-      updateBtn.style.display = 'block';
-      updateBtn.disabled = false;
-      updateBtn.title = 'Открыть страницу релиза';
+      offerManualUpdate(`Доступно обновление v${version}`);
       break;
     case 'available':
       updateDownloadedVersion = null;
@@ -715,6 +721,10 @@ function handleUpdateStatus(data) {
       updateText.textContent = 'Закрытие приложения...';
       break;
     case 'error':
+      // A failed check with no banner is not worth a message. A download that
+      // broke off must not say "загружается" forever.
+      if (updateBanner.style.display !== 'none') offerManualUpdate('Не удалось загрузить обновление');
+      break;
     case 'not-available':
     case 'checking':
       updateDownloadedVersion = null;
@@ -724,16 +734,27 @@ function handleUpdateStatus(data) {
 }
 
 async function handleUpdateBtnClick() {
-  if (!updateDownloadedVersion || !window.api) return;
+  if (!window.api) return;
   if (manualUpdateUrl) {
     await window.api.openExternal(manualUpdateUrl);
     return;
   }
+  if (!updateDownloadedVersion) return;
   try {
     updateBtn.disabled = true;
     updateBtn.textContent = 'Перезапуск...';
     updateText.textContent = 'Закрытие приложения...';
-    await window.api.installUpdate();
+    const result = await window.api.installUpdate();
+    if (result && result.manual) {
+      offerManualUpdate('Автообновление выключено', result.url);
+      return;
+    }
+    if (result && result.ok === false) {
+      updateBtn.disabled = false;
+      updateBtn.textContent = 'Повторить';
+      updateText.textContent = `Обновление не установлено: ${result.error}`;
+      return;
+    }
 
     // If we're still here after 8 seconds, the restart likely failed silently.
     // Show retry button so the user isn't stuck on "Closing app..." forever.

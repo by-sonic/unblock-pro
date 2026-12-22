@@ -119,6 +119,46 @@ app.whenReady().then(async () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     return document.getElementById('logsCopyLabel').textContent;
   })()`), 'Скопировано');
+  // Auto-connect and the tray start a search the window did not ask for, and the
+  // password dialog precedes the first strategy: it must be cancellable already.
+  win.webContents.send('fixture-status', { connected: false, binaryExists: true, searching: true });
+  await tick(win);
+  assert.deepEqual(await win.webContents.executeJavaScript(`[
+    document.getElementById('statusText').textContent,
+    document.querySelector('#connectBtn .btn-text').textContent,
+    document.getElementById('savePortBtn').disabled]`), ['Поиск стратегии...', 'Отменить подбор', true]);
+  win.webContents.send('fixture-status', { connected: false, binaryExists: true });
+
+  const banner = () => win.webContents.executeJavaScript(`({
+    visible: document.getElementById('updateBanner').checkVisibility(),
+    text: document.getElementById('updateText').textContent,
+    button: document.getElementById('updateBtn').checkVisibility() ? document.getElementById('updateBtn').textContent : null,
+    enabled: !document.getElementById('updateBtn').disabled, opened: window.api.openedUrl() })`);
+  const clickUpdate = async () => {
+    await win.webContents.executeJavaScript(`document.getElementById('updateBtn').click()`);
+    await tick(win);
+    return banner();
+  };
+  const releases = 'https://github.com/by-sonic/unblock-pro/releases/latest';
+  // GitHub is blocked on many of these networks: a broken download must not
+  // keep saying that it is still loading.
+  win.webContents.send('fixture-update', { status: 'available', version: '99.0.0' });
+  await tick(win);
+  assert.match((await banner()).text, /загружается/);
+  win.webContents.send('fixture-update', { status: 'error' });
+  await tick(win);
+  const updateError = await banner();
+  assert.deepEqual([updateError.text, updateError.button, updateError.enabled], ['Не удалось загрузить обновление', 'Скачать', true]);
+  assert.equal((await clickUpdate()).opened, releases);
+  // The app stays open when cleanup fails before an update; say why.
+  win.webContents.send('fixture-update', { status: 'downloaded', version: '99.0.0' });
+  win.webContents.send('fixture-install-result', { ok: false, error: 'пароль не введён' });
+  await tick(win);
+  const refused = await clickUpdate();
+  assert.deepEqual([refused.text, refused.button, refused.enabled], ['Обновление не установлено: пароль не введён', 'Повторить', true]);
+  win.webContents.send('fixture-install-result', { ok: false, manual: true, url: releases });
+  await tick(win);
+  assert.deepEqual([(await clickUpdate()).button, (await clickUpdate()).opened], ['Скачать', releases]);
   assert.deepEqual(errors, []);
   fs.mkdirSync(path.join(__dirname, '../temp'), { recursive: true });
   fs.writeFileSync(path.join(__dirname, '../temp/renderer-smoke.json'), JSON.stringify({ electron: process.versions.electron, measurements, partial, unknownMedia, targetState, saved, errors }, null, 2));
