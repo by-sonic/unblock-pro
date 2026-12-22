@@ -6,6 +6,7 @@ const https = require('https');
 const crypto = require('crypto');
 const dns = require('dns');
 const os = require('os');
+const { pipeline } = require('stream');
 const { probeGateway } = require('./discord-gateway');
 const sudo = require('@vscode/sudo-prompt');
 const { isMachOBinary, isMachOBinaryRunnable } = require('./binary-format');
@@ -22,6 +23,7 @@ const { copyFileResilient } = require('./safe-copy');
 const { inspectProtectedWindowsRuntime, systemPowerShellPath } = require('./windows-protected-runtime');
 const { runMacCleanup, runMacConnect } = require('./macos-cleanup');
 const { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns } = require('./mac-network-settings');
+const { createPfSession } = require('./mac-pf-session');
 const { DEFAULT_PROXY_PORT, normalizeProxyPort, resolveProxyPort } = require('./proxy-port');
 const { appendLogLine, buildLogReport, readLogTail } = require('./log-report');
 const {
@@ -55,11 +57,13 @@ const {
   validateProbe
 } = require('./connectivity-probes');
 const {
+  MAX_PARTIAL_RETRIES,
   buildOutcome,
   describeOutcome,
   describeTally,
   isAcceptable,
-  pickBetterOutcome,
+  isBestPossible,
+  takeBestPartial,
   tallyFailures
 } = require('./strategy-outcome');
 const {
@@ -1276,6 +1280,9 @@ function sendStatus(extra = {}) {
       disconnectReason: disconnectReason,
       connectedSince: connectedSince,
       strategyProgress: strategyProgress,
+      // The window may not know about a search at all: auto-connect and the tray
+      // start it too, and the password dialog comes before the first strategy.
+      searching: isSearching && !isConnected,
       ...extra
     });
   }
@@ -1362,7 +1369,7 @@ function updateTrayMenu() {
     },
     {
       label: isSearching && !isConnected ? 'Отменить подбор' : 'Отключить',
-      click: () => stopProxy(),
+      click: () => stopProxy({ byUser: true }),
       enabled: isConnected || isSearching
     },
     { type: 'separator' },
@@ -1384,11 +1391,21 @@ function downloadFileDirect(url, dest, timeoutMs = 120000) {
       return;
     }
     
-    file.on('error', (err) => {
+    // A broken connection reaches us through the file as well as the response.
+    // The code goes into the message: downloadFile() decides by it whether to
+    // retry, and the user sees the matching explanation.
+    let failed = false;
+    const fail = (err) => {
+      // Only once: by the time a second error arrives, a retry may already be
+      // writing to the same path.
+      if (failed) return;
+      failed = true;
       file.close();
       try { fs.unlinkSync(dest); } catch (e) {}
-      reject(err);
-    });
+      const interrupted = ['ECONNRESET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(err.code);
+      reject(interrupted ? new Error(`ECONNRESET: соединение оборвалось (${err.message})`) : err);
+    };
+    file.on('error', fail);
     
     const request = https.get(url, { family: 4, lookup: ipv4Lookup }, (response) => {
       if (response.statusCode === 302 || response.statusCode === 301) {
@@ -1416,23 +1433,16 @@ function downloadFileDirect(url, dest, timeoutMs = 120000) {
         }
       });
       
-      response.pipe(file);
-      
-      file.on('finish', () => {
-        file.close();
-        resolve();
-      });
+      // Not pipe(): when the connection breaks mid-body it neither finishes the
+      // file nor reports an error, and the download would wait forever.
+      pipeline(response, file, (err) => { if (err) fail(err); else resolve(); });
     });
     
-    request.on('error', (err) => {
-      file.close();
-      try { fs.unlinkSync(dest); } catch (e) {}
-      reject(err);
-    });
+    request.on('error', fail);
     
     request.setTimeout(timeoutMs, () => {
+      fail(new Error('Timeout'));
       request.destroy();
-      reject(new Error('Timeout'));
     });
   });
 }
@@ -1737,6 +1747,10 @@ let quicBlockEnabled = false;
 // token is released with `pfctl -X`. Without releasing ours, pf stayed enabled
 // after disconnect and kept interfering with other networking tools.
 let pfEnableToken = null;
+// The same two facts on disk: the kernel keeps both after a crash.
+const macPfSession = process.platform === 'darwin'
+  ? createPfSession(path.join(app.getPath('userData'), 'mac-pf-session.json'))
+  : null;
 
 // Writes the pf ruleset. Returns the path to load, or null when there is nothing
 // to load: the rules are already in the system config, or the file failed.
@@ -1768,13 +1782,16 @@ function writeQuicBlockConfig() {
 async function prepareMacSystem() {
   const pfConfPath = writeQuicBlockConfig();
   const hosts = planHostsUpdateMacOS();
-  const result = await runMacConnect({ pfConfPath, hostsUpdate: hosts.update }, { sudoExec: sudo.exec.bind(sudo) });
+  const result = await runMacConnect({ pfConfPath, hostsUpdate: hosts.update, staleToken: pfEnableToken }, {
+    sudoExec: sudo.exec.bind(sudo)
+  });
 
   if (pfConfPath) {
     if (result.pfLoaded) {
       // `-E` writes its token to stderr, so both streams are in the output.
       pfEnableToken = parsePfEnableToken(result.output);
       quicBlockEnabled = true;
+      macPfSession.save({ rules: true, token: pfEnableToken });
       sendLog({ type: 'info', message: 'UDP заблокирован (QUIC + Discord Voice) — трафик идёт через TCP' });
     } else {
       sendLog({ type: 'warning', message: 'UDP блокировка не установлена — Discord голос и YouTube могут не работать' });
@@ -1802,6 +1819,7 @@ async function disableQuicBlock(hostsCleanup = null) {
   });
   if (result.pfRestored) quicBlockEnabled = false;
   if (result.tokenReleased) pfEnableToken = null;
+  macPfSession.save({ rules: quicBlockEnabled, token: pfEnableToken });
   if (hostsCleanup && result.hostsRestored) sendLog({ type: 'info', message: 'Записи приложения убраны из hosts' });
   if (!result.ok) sendLog({ type: 'warning', message: `Очистка системных настроек не завершена: ${result.error}` });
   return result;
@@ -1891,6 +1909,9 @@ function testSingleConnection(port, timeoutSec, url) {
     execFile(
       'curl',
       [
+        // NO_PROXY or a personal ~/.curlrc would send the probe past the strategy
+        // and make the direct connection count as a working bypass.
+        '-q', '--noproxy', '',
         '--socks5-hostname', `127.0.0.1:${port}`,
         '--connect-timeout', String(timeoutSec),
         '--max-time', String(timeoutSec + 5),
@@ -1919,7 +1940,8 @@ async function testProxyConnection(port = tpwsPort, timeouts = PROBE_TIMEOUTS, m
     shouldAbort: () => cancelRequested,
     screen: (url) => testSingleConnection(port, screenTimeoutSec, url),
     full: (url) => testSingleConnection(port, fullTimeoutSec, url),
-    youtubeExtra: () => mediaProbe({ port, seconds: screenTimeoutSec, shouldAbort: () => cancelRequested }),
+    youtubeExtra: () => mediaProbe({ port, seconds: screenTimeoutSec, pageSeconds: fullTimeoutSec, shouldAbort: () => cancelRequested }),
+    discordExtra: async () => (await probeGateway({ port, timeoutMs: fullTimeoutSec * 1000 })).ok,
     log: sendLog
   });
 }
@@ -2001,7 +2023,7 @@ async function testDirectConnection(timeouts = PROBE_TIMEOUTS, mediaProbe = crea
     shouldAbort: () => cancelRequested,
     screen: (url) => testSingleDirectConnection(url, screenTimeoutSec),
     full: (url) => testSingleDirectConnection(url, fullTimeoutSec),
-    youtubeExtra: () => mediaProbe({ seconds: screenTimeoutSec, shouldAbort: () => cancelRequested }),
+    youtubeExtra: () => mediaProbe({ seconds: screenTimeoutSec, pageSeconds: fullTimeoutSec, shouldAbort: () => cancelRequested }),
     discordExtra: async () => (await probeGateway({ timeoutMs: fullTimeoutSec * 1000 })).ok,
     log: sendLog
   });
@@ -2321,6 +2343,7 @@ async function startProxy() {
   searchCompletion = new Promise(resolve => { finishSearch = resolve; });
   cancelRequested = false;
   updateTrayMenu();
+  sendStatus();
   try {
     activeTargetUrl = normalizeTargetUrl(loadSettings().customTargetUrl || '');
     tpwsPort = resolveProxyPort(loadSettings().proxyPort);
@@ -2334,7 +2357,8 @@ async function startProxy() {
   } finally {
     // A cancelled search may still have an outstanding elevation callback.
     try {
-      if (!isConnected && (cancelRequested || quicBlockEnabled || pfEnableToken !== null || macNetworkSettings?.hasPending())) {
+      if (!isConnected && (cancelRequested || quicBlockEnabled || pfEnableToken !== null ||
+          macNetworkSettings?.hasPending() || prepareHostsRemoval())) {
         const error = lastError;
         const errorCode = lastErrorCode;
         const cleanup = await stopProxy();
@@ -2592,16 +2616,23 @@ async function runProxyStartAttempt() {
   const queue = [...strategies];
   const mediaProbe = createMediaProbe();
   const probeFailures = {};
-  let bestPartial = null;
+  const partials = [];
+  let partialRetries = 0;
   let acceptPartial = false;
 
+  // Filtering that comes and goes can take down a fallback minutes after it
+  // passed, so a failed retry moves on to the next best one. Bounded: each
+  // retry waits with the patient timeouts.
   const queueRetry = () => {
-    if (acceptPartial || !bestPartial || cancelRequested) return false;
+    if (cancelRequested || partialRetries >= MAX_PARTIAL_RETRIES) return false;
+    const next = takeBestPartial(partials);
+    if (!next) return false;
+    partialRetries++;
     acceptPartial = true;
-    queue.push(bestPartial.strategy);
+    queue.push(next.strategy);
     sendLog({
       type: 'info',
-      message: `Полностью рабочей стратегии нет. Возвращаюсь к ${bestPartial.strategy.name} — ${describeOutcome(bestPartial.outcome)}`
+      message: `Полностью рабочей стратегии нет. Возвращаюсь к ${next.strategy.name} — ${describeOutcome(next.outcome)}`
     });
     return true;
   };
@@ -2728,7 +2759,8 @@ async function runProxyStartAttempt() {
         // The probes use the local SOCKS port directly. Update system proxy
         // preferences once, when the candidate is ready to carry user traffic.
         const { outcome, failed } = await testProxyConnection(tpwsPort, timeouts, mediaProbe);
-        tallyFailures(probeFailures, failed);
+        // The retry pass repeats strategies that are already in the tally.
+        if (!acceptPartial) tallyFailures(probeFailures, failed);
 
         // The probes above take seconds; the user may have disconnected or quit
         // in the meantime. Committing now would switch the system proxy back on
@@ -2750,7 +2782,7 @@ async function runProxyStartAttempt() {
           continue;
         }
 
-        if (isAcceptable(outcome, acceptPartial)) {
+        if (isAcceptable(outcome, acceptPartial || isBestPossible(outcome, !mediaProbe.exhausted()))) {
           if (!enableSystemProxy(tpwsPort)) {
             const cleanup = await stopProxy();
             if (!cleanup.success) return cleanup;
@@ -2767,9 +2799,7 @@ async function runProxyStartAttempt() {
           // exit so the next iteration starts with a free port.
           if (outcome.level === 'partial') {
             sendLog({ type: 'info', message: `${strategy.name}: ${describeOutcome(outcome)} — запоминаю как запасной вариант` });
-            if (pickBetterOutcome(bestPartial && bestPartial.outcome, outcome) === outcome) {
-              bestPartial = { strategy, outcome };
-            }
+            partials.push({ strategy, outcome });
           } else {
             sendLog({ type: 'warning', message: `${strategy.name}: не прошла проверку соединения` });
           }
@@ -2826,7 +2856,8 @@ async function runProxyStartAttempt() {
 
         // winws is running — test what the DPI bypass actually achieves.
         const { outcome, failed } = await testDirectConnection(timeouts, mediaProbe);
-        tallyFailures(probeFailures, failed);
+        // The retry pass repeats strategies that are already in the tally.
+        if (!acceptPartial) tallyFailures(probeFailures, failed);
 
         if (cancelRequested) {
           proxyProcess = null;
@@ -2843,7 +2874,7 @@ async function runProxyStartAttempt() {
           continue;
         }
 
-        if (isAcceptable(outcome, acceptPartial)) {
+        if (isAcceptable(outcome, acceptPartial || isBestPossible(outcome, !mediaProbe.exhausted()))) {
           commitConnectedStrategy(strategy.name, outcome);
 
           // Set up close handler for the connected process. Generation-gated for
@@ -2877,9 +2908,7 @@ async function runProxyStartAttempt() {
           // WinDivert filters cannot blame the successor.
           if (outcome.level === 'partial') {
             sendLog({ type: 'info', message: `${strategy.name}: ${describeOutcome(outcome)} — запоминаю как запасной вариант` });
-            if (pickBetterOutcome(bestPartial && bestPartial.outcome, outcome) === outcome) {
-              bestPartial = { strategy, outcome };
-            }
+            partials.push({ strategy, outcome });
           } else {
             sendLog({ type: 'warning', message: `${strategy.name}: не прошла проверку соединения` });
           }
@@ -2920,15 +2949,15 @@ async function runProxyStartAttempt() {
   return { success: false, error: lastError };
 }
 
-function stopProxy() {
+function stopProxy(options) {
   if (stopPromise) return stopPromise;
-  stopPromise = performStopProxy().finally(() => { stopPromise = null; });
+  stopPromise = performStopProxy(options).finally(() => { stopPromise = null; });
   return stopPromise;
 }
 
 async function stopAndWaitForSearch() {
   const searching = searchCompletion;
-  const result = await stopProxy();
+  const result = await stopProxy({ byUser: true });
   if (searching) {
     await searching;
     return stopProxy();
@@ -2936,10 +2965,11 @@ async function stopAndWaitForSearch() {
   return result;
 }
 
-async function performStopProxy() {
+async function performStopProxy({ byUser = false } = {}) {
   // Tell a running search to stand down. It yields on every probe, so without
   // this it would carry on spawning processes after the user disconnected or quit.
   cancelRequested = true;
+  const wasActive = isConnected || isSearching;
   if (elevatedCancelFile) {
     try { fs.writeFileSync(elevatedCancelFile, 'cancel', 'ascii'); } catch (e) {}
   }
@@ -2998,10 +3028,49 @@ async function performStopProxy() {
   clearError();
   logPendingNetworkRestore(networkCleanup);
   updateTrayMenu();
-  sendLog({ type: 'info', message: 'Отключено пользователем' });
+  // Failed searches, crashes and a plain quit come through here too; blaming the
+  // user for them made the logs in bug reports misleading.
+  if (byUser && wasActive) sendLog({ type: 'info', message: 'Отключено пользователем' });
   sendStatus();
   
   return { success: true };
+}
+
+// A crash, a forced quit or a shutdown skips the cleanup a disconnect does. The
+// proxy and DNS are restored at launch without asking; the pf rules and the
+// hosts block need root on macOS, so there the user decides.
+async function recoverInterruptedSession({ willReconnect = false } = {}) {
+  const leftover = macPfSession && macPfSession.load();
+  if (leftover) {
+    // From here on any disconnect or quit removes them.
+    quicBlockEnabled = leftover.rules;
+    pfEnableToken = leftover.token;
+  }
+  const hostsCleanup = prepareHostsRemoval();
+  if (!leftover && !hostsCleanup) return;
+  // Connecting puts both in place again, and its disconnect takes them out.
+  if (willReconnect) return;
+
+  if (process.platform === 'win32') {
+    const result = applyHostsRemovalWindows(hostsCleanup);
+    if (!result.ok) sendLog({ type: 'warning', message: `Записи прошлого сеанса остались в hosts: ${result.error}` });
+    return;
+  }
+
+  const left = [leftover && 'блокировка UDP', hostsCleanup && 'записи в hosts'].filter(Boolean).join(' и ');
+  sendLog({ type: 'warning', message: `Прошлый сеанс завершился без очистки, остались: ${left}` });
+  // On macOS the question is a sheet of the window, which opens a bit later.
+  if (!mainWindow.isVisible()) await new Promise((resolve) => mainWindow.once('show', resolve));
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Убрать', 'Позже'],
+    defaultId: 0,
+    cancelId: 1,
+    message: 'Прошлый сеанс завершился без очистки',
+    detail: `В системе остались: ${left}. Они могут мешать VPN и Discord. Чтобы их убрать, понадобится пароль администратора.`
+  });
+  // The tray stays usable while the question is open.
+  if (response === 0 && !isSearching && !isConnected) await stopProxy();
 }
 
 async function handleConnectedProcessExit(message) {
@@ -3115,20 +3184,27 @@ function createTray() {
 
 // ============= AUTO-UPDATER =============
 
+// electron-updater reads both flags when it needs them, so a changed setting
+// applies at once. Otherwise an update downloaded before the user opted out
+// would still be installed on quit.
+function applyUpdateMode() {
+  if (isDev) return;
+  const { manualInstall } = resolveUpdateMode({ platform: process.platform, autoUpdate: loadSettings().autoUpdate });
+  autoUpdater.autoDownload = !manualInstall;
+  autoUpdater.autoInstallOnAppQuit = !manualInstall;
+}
+
 function setupAutoUpdater() {
   if (isDev) return; // Don't check for updates in dev mode
   
-  const settings = loadSettings();
-  const { manualInstall } = resolveUpdateMode({ platform: process.platform, autoUpdate: settings.autoUpdate });
-  autoUpdater.autoDownload = !manualInstall;
-  autoUpdater.autoInstallOnAppQuit = !manualInstall;
+  applyUpdateMode();
   
   autoUpdater.on('checking-for-update', () => {
     sendUpdateStatus('checking');
   });
   
   autoUpdater.on('update-available', (info) => {
-    sendUpdateStatus(manualInstall ? 'manual-available' : 'available', info.version);
+    sendUpdateStatus(autoUpdater.autoDownload ? 'available' : 'manual-available', info.version);
   });
   
   autoUpdater.on('update-not-available', () => {
@@ -3190,7 +3266,8 @@ ipcMain.handle('get-status', () => {
     errorCode: lastErrorCode,
     disconnectReason: disconnectReason,
     connectedSince: connectedSince,
-    strategyProgress: strategyProgress
+    strategyProgress: strategyProgress,
+    searching: isSearching && !isConnected
   };
 });
 
@@ -3570,6 +3647,7 @@ ipcMain.handle('set-auto-update', (event, enabled) => {
   const settings = loadSettings();
   settings.autoUpdate = enabled;
   saveSettings(settings);
+  applyUpdateMode();
   return { success: true };
 });
 
@@ -3681,6 +3759,10 @@ if (!gotTheLock) {
     // Apply saved auto-start setting
     const settings = loadSettings();
     applyAutoStart(settings.autoStart);
+
+    recoverInterruptedSession({ willReconnect: settings.autoConnect === true }).catch((e) => {
+      sendLog({ type: 'warning', message: `Не удалось проверить следы прошлого сеанса: ${e.message}` });
+    });
     
     // Auto-connect if enabled
     if (settings.autoConnect) {

@@ -115,4 +115,8 @@ test('tpws patches ship with the app, stay LF and are applied by both builds', (
   const workflow = read('.github/workflows/build.yml');
   assert.ok(workflow.indexOf('TPWS_PATCHES') < workflow.indexOf('make -C temp/zapret/tpws mac'),
     'CI patches before it compiles');
+  const developer = read('scripts/download-binaries.js');
+  const patched = developer.indexOf('of TPWS_PATCHES)');
+  assert.ok(patched > 0 && patched < developer.indexOf("execFileSync('make'"),
+    'npm run download-binaries patches before it compiles');
 });

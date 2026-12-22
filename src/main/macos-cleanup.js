@@ -81,13 +81,18 @@ async function runMacCleanup({ quicBlockEnabled = false, pfEnableToken = null, h
 // so pf and hosts used to cost two dialogs on every single connection.
 //
 // pf output stays on stdout because it carries the enable token. Its failure is
-// not fatal, and a failed hosts step only loses its marker: neither stops the
-// other one.
-function buildMacConnectCommand({ pfConfPath = null, hostsUpdate = null }) {
+// not fatal, and a failed step only loses its marker: neither stops the other
+// one. `staleToken` belongs to a crashed session; it is released only after pf
+// has been enabled again, so pf never switches off in between.
+function buildMacConnectCommand({ pfConfPath = null, hostsUpdate = null, staleToken = null }) {
   const lines = [];
   if (pfConfPath) {
-    lines.push(`/sbin/pfctl -f ${shQuote(pfConfPath)} 2>/dev/null`);
-    lines.push('/sbin/pfctl -E 2>&1');
+    if (staleToken !== null && !/^\d+$/.test(String(staleToken))) throw new Error('Invalid pf enable token');
+    lines.push(`if /sbin/pfctl -f ${shQuote(pfConfPath)} 2>/dev/null; then`);
+    lines.push("printf '%s\\n' 'UNBLOCK_CONNECT_PF'");
+    const release = staleToken === null ? '' : ` && /sbin/pfctl -X ${staleToken} >/dev/null 2>&1`;
+    lines.push(`/sbin/pfctl -E 2>&1${release}`);
+    lines.push('fi');
   }
   if (hostsUpdate) lines.push(`if ${hostsReplaceCondition(hostsUpdate)}; then printf '%s\\n' 'UNBLOCK_CONNECT_HOSTS'; fi`);
   if (lines.length === 0) return null;
@@ -109,9 +114,9 @@ async function runMacConnect(plan, { sudoExec }) {
   return {
     ...nothing,
     elevated: true,
-    // Rules may be in force even if the token was not printed, so a command
-    // that ran counts: the disconnect must still take them out.
-    pfLoaded: !error,
+    // The rules can be in force without a token, but not without this marker:
+    // the script always exits 0, so its status says nothing about pf.
+    pfLoaded: markers.has('UNBLOCK_CONNECT_PF'),
     hostsUpdated: markers.has('UNBLOCK_CONNECT_HOSTS'),
     output,
     error: error || null

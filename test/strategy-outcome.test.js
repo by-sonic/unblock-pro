@@ -9,6 +9,7 @@ const {
   describeTally,
   isAcceptable,
   pickBetterOutcome,
+  takeBestPartial,
   tallyFailures
 } = require('../src/main/strategy-outcome');
 
@@ -88,4 +89,11 @@ test('the summary names the probe that failed most, with counts', () => {
 
 test('an empty tally produces no summary rather than an empty list', () => {
   assert.equal(describeTally({}, 52), '');
+});
+
+test('fallbacks are taken best first, in list order on a tie, each only once', () => {
+  const youtube = buildOutcome({ youtube: true });
+  const both = buildOutcome({ youtube: true, discord: true }, 'unknown');
+  const candidates = [{ id: 1, outcome: youtube }, { id: 2, outcome: both }, { id: 3, outcome: youtube }];
+  assert.deepEqual([1, 2, 3, 4].map(() => takeBestPartial(candidates)?.id), [2, 1, 3, undefined]);
 });

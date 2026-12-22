@@ -93,3 +93,25 @@ test('persistent discovery failures are bounded and cannot displace verified ser
   assert.equal(pickBetterOutcome(discord, both), both);
   assert.equal(isAcceptable(both), false);
 });
+
+test('the watch page gets the page budget, the CDN handshake keeps the short one', async () => {
+  // The page is ~1.35 MB, larger than the volume probe that is given 12 s. With
+  // the 6 s screening budget a slow but working link never found the server, so
+  // every strategy stayed "unverified" and the sweep ran to the end.
+  const requests = [];
+  const check = createMediaProbe(async (url, seconds) => {
+    requests.push(seconds);
+    return url === WATCH_PAGE ? page : { status: 204 };
+  });
+  assert.equal(await check({ ...options, pageSeconds: 12 }), 'reachable');
+  assert.deepEqual(requests, [12, 6]);
+});
+
+test('the probe tells when the media server can no longer be discovered', async () => {
+  const lost = createMediaProbe(async () => null);
+  for (let i = 0; i < 3; i++) { assert.equal(lost.exhausted(), false); await lost(options); }
+  assert.equal(lost.exhausted(), true);
+  const found = createMediaProbe(async (url) => url === WATCH_PAGE ? page : { status: 204 });
+  for (let i = 0; i < 5; i++) await found(options);
+  assert.equal(found.exhausted(), false);
+});

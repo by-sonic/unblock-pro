@@ -16,6 +16,9 @@
 
 const SERVICES = Object.freeze(['youtube', 'discord']);
 
+// How many fallbacks are started again after a sweep without a full match.
+const MAX_PARTIAL_RETRIES = 4;
+
 const SERVICE_LABELS = Object.freeze({
   youtube: 'YouTube',
   discord: 'Discord'
@@ -48,11 +51,33 @@ function isAcceptable(outcome, acceptPartial = false) {
 
 // A site without a verified media server is worth less than one verified
 // service. Prefer the earliest strategy among candidates of equal quality.
+function outcomeScore(outcome) {
+  return outcome && outcome.level !== 'none'
+    ? outcome.passed.length - (outcome.media === 'unknown' ? 0.5 : 0)
+    : -1;
+}
+
 function pickBetterOutcome(current, candidate) {
-  const score = (o) => (o && o.level !== 'none'
-    ? o.passed.length - (o.media === 'unknown' ? 0.5 : 0)
-    : -1);
-  return score(candidate) > score(current) ? candidate : current;
+  return outcomeScore(candidate) > outcomeScore(current) ? candidate : current;
+}
+
+// Without the address of a media server no strategy can be verified in full. Once
+// that address cannot be found any more, both services with unverified video is
+// the top score, and trying the remaining strategies only costs minutes.
+function isBestPossible(outcome, mediaDiscoverable) {
+  return Boolean(outcome) && !mediaDiscoverable && outcome.media === 'unknown' &&
+    outcome.passed.length === SERVICES.length;
+}
+
+// Removes the best candidate from the list and returns it. A fallback may stop
+// working by the time it is started again, so the others have to stay available.
+function takeBestPartial(candidates) {
+  let best = null;
+  for (const candidate of candidates) {
+    if (outcomeScore(candidate.outcome) > outcomeScore(best && best.outcome)) best = candidate;
+  }
+  if (best) candidates.splice(candidates.indexOf(best), 1);
+  return best;
 }
 
 function listServices(names) {
@@ -89,12 +114,15 @@ function describeTally(tally, totalStrategies) {
 }
 
 module.exports = {
+  MAX_PARTIAL_RETRIES,
   SERVICES,
   SERVICE_LABELS,
   buildOutcome,
   describeOutcome,
   describeTally,
   isAcceptable,
+  isBestPossible,
   pickBetterOutcome,
+  takeBestPartial,
   tallyFailures
 };
