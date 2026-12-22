@@ -71,15 +71,13 @@ function Get-AutostartTasks {
   Get-ScheduledTask -TaskPath '\UnblockPro\' -ErrorAction SilentlyContinue
 }
 
-# The installed app itself applies the saved switch when it starts. The runner's
-# administrator token is not split by UAC, and with it Chromium cannot start its
-# sandboxed processes and the app exits at once, hence --no-sandbox here only.
+# The installed app itself applies the saved switch when it starts.
 function Invoke-AppWithAutostart([bool]$enabled) {
   $settings = Join-Path $env:APPDATA 'unblock-pro\settings.json'
   New-Item -ItemType Directory -Force (Split-Path -Parent $settings) | Out-Null
   $json = @{ autoStart = $enabled; autoConnect = $false; autoUpdate = $false; selectedStrategy = 'auto' } | ConvertTo-Json
   [IO.File]::WriteAllText($settings, $json)
-  Start-Process -FilePath $exe -ArgumentList '--no-sandbox'
+  Start-Process -FilePath $exe
   try {
     $deadline = (Get-Date).AddSeconds(90)
     while ((@(Get-AutostartTasks).Count -gt 0) -ne $enabled -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
@@ -103,6 +101,30 @@ function Assert-AutostartTask([string]$when) {
   Write-Host "$when`: the autostart task is in place."
 }
 
+# The runner signs in as the built-in Administrator, whose token UAC does not
+# split. Up to 2.0.37 Windows refused to create the sandboxed processes there
+# and the app exited before its window appeared.
+function Assert-Starts {
+  $app = Start-Process -FilePath $exe -PassThru
+  try {
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+      Start-Sleep -Seconds 1
+      if ($app.HasExited) { throw 'The installed app exited right after the start' }
+      $renderer = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" |
+        Where-Object { $_.CommandLine -match '--type=renderer' } | Select-Object -First 1
+    } until ($renderer -or (Get-Date) -gt $deadline)
+    if (-not $renderer) { throw 'The installed app has not created its window process' }
+    if ($renderer.CommandLine -match '--no-sandbox') { throw 'The window process runs without the Chromium sandbox' }
+    Start-Sleep -Seconds 5
+    if ($app.HasExited) { throw 'The installed app did not stay open' }
+  } finally {
+    Get-Process -Name 'UnblockPro' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  }
+  Write-Host 'The installed app starts and keeps its sandbox.'
+}
+
 if ($PreviousSetup) {
   Invoke-Setup $PreviousSetup
   $broken = @(Get-UnreadableFiles).Count
@@ -111,6 +133,7 @@ if ($PreviousSetup) {
 
 Invoke-Setup $Setup
 Assert-Installed
+Assert-Starts
 
 Invoke-AppWithAutostart $true
 Assert-AutostartTask 'Switched on'
