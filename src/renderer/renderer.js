@@ -112,7 +112,8 @@ const ERROR_TITLES = {
   'NETWORK_UNAVAILABLE': 'Нет сети',
   'ALREADY_RUNNING': 'Уже подключено',
   'RUNTIME_INTEGRITY': 'Файлы движка изменены',
-  'CLEANUP_FAILED': 'Очистка не завершена'
+  'CLEANUP_FAILED': 'Очистка не завершена',
+  'AUTOSTART_FAILED': 'Автозапуск не изменён'
 };
 
 // Initialize
@@ -159,7 +160,17 @@ function setupEventListeners() {
   savePortBtn.addEventListener('click', saveProxyPort);
   
   autostartToggle.addEventListener('change', async () => {
-    await window.api.setAutoStart(autostartToggle.checked);
+    const enabled = autostartToggle.checked;
+    autostartToggle.disabled = true;
+    try {
+      const result = await window.api.setAutoStart(enabled);
+      if (!result.success) throw new Error(result.error);
+    } catch (error) {
+      autostartToggle.checked = !enabled;
+      showError('AUTOSTART_FAILED', error.message);
+    } finally {
+      autostartToggle.disabled = false;
+    }
   });
   
   autoconnectToggle.addEventListener('change', async () => {

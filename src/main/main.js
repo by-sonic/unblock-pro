@@ -21,6 +21,7 @@ const {
 } = require('./system-files');
 const { copyFileResilient } = require('./safe-copy');
 const { inspectProtectedWindowsRuntime, systemPowerShellPath } = require('./windows-protected-runtime');
+const { setWindowsAutostart } = require('./windows-autostart');
 const { runMacCleanup, runMacConnect } = require('./macos-cleanup');
 const { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns } = require('./mac-network-settings');
 const { createPfSession } = require('./mac-pf-session');
@@ -149,12 +150,26 @@ function saveSettings(settings) {
   } catch (e) {}
 }
 
+// The startup pass and the switch must not race for the same Windows task.
+let autoStartQueue = Promise.resolve();
+
 function applyAutoStart(enabled) {
-  if (isDev) return; // Don't set login items in dev mode
-  app.setLoginItemSettings({
-    openAtLogin: enabled,
-    openAsHidden: true
-  });
+  if (isDev) return Promise.resolve({ ok: true }); // Don't set login items in dev mode
+  if (process.platform !== 'win32') {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      openAsHidden: true
+    });
+    return Promise.resolve({ ok: true });
+  }
+  autoStartQueue = autoStartQueue.then(async () => {
+    const result = await setWindowsAutostart({ enabled, executablePath: process.execPath });
+    // Versions up to 2.0.35 wrote a Run entry, which Windows never starts for
+    // an app that requires administrator rights.
+    if (result.ok) app.setLoginItemSettings({ openAtLogin: false });
+    return result;
+  }).catch((e) => ({ ok: false, error: e.message }));
+  return autoStartQueue;
 }
 
 // The macOS runtime is compiled from a pinned zapret commit — see
@@ -3628,11 +3643,15 @@ ipcMain.handle('check-for-updates', () => {
   if (!isDev) autoUpdater.checkForUpdates().catch(() => {});
 });
 
-ipcMain.handle('set-auto-start', (event, enabled) => {
+ipcMain.handle('set-auto-start', async (event, enabled) => {
+  const result = await applyAutoStart(enabled);
+  if (!result.ok) {
+    sendLog({ type: 'error', message: `Не удалось ${enabled ? 'включить' : 'выключить'} автозапуск: ${result.error}` });
+    return { success: false, error: result.error };
+  }
   const settings = loadSettings();
   settings.autoStart = enabled;
   saveSettings(settings);
-  applyAutoStart(enabled);
   return { success: true };
 });
 
@@ -3758,7 +3777,11 @@ if (!gotTheLock) {
     
     // Apply saved auto-start setting
     const settings = loadSettings();
-    applyAutoStart(settings.autoStart);
+    applyAutoStart(settings.autoStart === true).then((result) => {
+      if (!result.ok && settings.autoStart) {
+        sendLog({ type: 'warning', message: `Автозапуск не настроен: ${result.error}` });
+      }
+    });
 
     recoverInterruptedSession({ willReconnect: settings.autoConnect === true }).catch((e) => {
       sendLog({ type: 'warning', message: `Не удалось проверить следы прошлого сеанса: ${e.message}` });

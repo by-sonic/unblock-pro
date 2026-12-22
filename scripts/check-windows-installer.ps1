@@ -4,6 +4,10 @@
 # release, so upgrading over a broken install is covered too (#79: 2.0.24 and
 # 2.0.25 left every installed file with an empty DACL).
 #
+# It also switches autostart on in the installed app and checks that the sign-in
+# task outlives an update and is gone after an uninstall. It cannot check the
+# sign-in itself: a hosted runner is never restarted.
+#
 # Runs on a throwaway runner only: it installs into Program Files.
 
 param(
@@ -63,6 +67,37 @@ process.exit(result.ok ? 0 : 1);
   Write-Host 'Installed files are readable and the protected runtime check passes.'
 }
 
+function Get-AutostartTasks {
+  Get-ScheduledTask -TaskPath '\UnblockPro\' -ErrorAction SilentlyContinue
+}
+
+# The installed app itself applies the saved switch when it starts.
+function Invoke-AppWithAutostart([bool]$enabled) {
+  $settings = Join-Path $env:APPDATA 'unblock-pro\settings.json'
+  New-Item -ItemType Directory -Force (Split-Path -Parent $settings) | Out-Null
+  $json = @{ autoStart = $enabled; autoConnect = $false; autoUpdate = $false; selectedStrategy = 'auto' } | ConvertTo-Json
+  [IO.File]::WriteAllText($settings, $json)
+  Start-Process -FilePath $exe
+  try {
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((@(Get-AutostartTasks).Count -gt 0) -ne $enabled -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    $tasks = @(Get-AutostartTasks)
+    if (($tasks.Count -gt 0) -ne $enabled) { throw "Autostart $enabled left $($tasks.Count) scheduled tasks" }
+  } finally {
+    Get-Process -Name 'UnblockPro' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+  }
+}
+
+function Assert-AutostartTask([string]$when) {
+  $tasks = @(Get-AutostartTasks)
+  if ($tasks.Count -ne 1) { throw "$when`: expected one autostart task, found $($tasks.Count)" }
+  $action = $tasks[0].Actions[0].Execute.Trim('"')
+  if ($action -ne $exe) { throw "$when`: the task starts $action instead of $exe" }
+  if ($tasks[0].Principal.RunLevel -ne 'Highest') { throw "$when`: the task is not elevated" }
+  Write-Host "$when`: the autostart task is in place."
+}
+
 if ($PreviousSetup) {
   Invoke-Setup $PreviousSetup
   $broken = @(Get-UnreadableFiles).Count
@@ -72,6 +107,15 @@ if ($PreviousSetup) {
 Invoke-Setup $Setup
 Assert-Installed
 
+Invoke-AppWithAutostart $true
+Assert-AutostartTask 'Switched on'
+Invoke-AppWithAutostart $false
+Write-Host 'Switched off: the autostart task is gone.'
+Invoke-AppWithAutostart $true
+# Installing again runs the uninstaller of the installed version, as updates do.
+Invoke-Setup $Setup
+Assert-AutostartTask 'After an update'
+
 $uninstaller = Join-Path $dir 'Uninstall UnblockPro.exe'
 Write-Host "Uninstalling with $uninstaller"
 Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait | Out-Null
@@ -80,3 +124,5 @@ $deadline = (Get-Date).AddSeconds(120)
 while ((Test-Path -LiteralPath $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
 if (Test-Path -LiteralPath $exe) { throw "$exe is still present after uninstall" }
 Write-Host 'Uninstall removed the app.'
+if (@(Get-AutostartTasks).Count -ne 0) { throw 'The autostart task outlived the uninstall' }
+Write-Host 'Uninstall removed the autostart task.'

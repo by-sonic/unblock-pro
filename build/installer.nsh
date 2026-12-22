@@ -58,4 +58,10 @@
 !macro customUnInstall
   nsExec::ExecToLog 'powershell -ExecutionPolicy Bypass -NoProfile -File "$INSTDIR\resources\uninstall-clean-hosts.ps1"'
   Pop $0
+  ; Every update runs this uninstaller too, with --updated. The sign-in task has
+  ; to outlive that, or updating would silently switch autostart off.
+  ${ifNot} ${isUpdated}
+    nsExec::ExecToLog 'powershell -ExecutionPolicy Bypass -NoProfile -File "$INSTDIR\resources\uninstall-remove-autostart.ps1"'
+    Pop $0
+  ${endIf}
 !macroend
