@@ -5,7 +5,7 @@ name: Autostart sign-in check
 on:
   push:
     branches: [test/windows-autostart]
-    paths-ignore: ['scripts/login-check/diag.ps1', '.github/workflows/login-check*.yml']
+    paths-ignore: ['scripts/login-check/diag.ps1', 'scripts/check-windows-installer.ps1', '.github/workflows/login-check*.yml']
 
 permissions:
   contents: read

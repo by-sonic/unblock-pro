@@ -4,23 +4,17 @@ name: Autostart diagnostics
 on:
   push:
     branches: [test/windows-autostart]
-    paths: ['scripts/login-check/diag.ps1', '.github/workflows/login-check-diag.yml']
+    paths: ['scripts/check-windows-installer.ps1', '.github/workflows/login-check-diag.yml']
 
 permissions:
   contents: read
   actions: read
 
 jobs:
-  diag:
+  # The installer check on its own, on the setup built by an earlier run.
+  installer:
     runs-on: windows-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { build: released, args: '' }
-          - { build: released, args: '--no-sandbox' }
-          - { build: new, args: '--no-sandbox' }
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
@@ -28,6 +22,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $to = "$env:RUNNER_TEMP\setup"
-          if ('${{ matrix.build }}' -eq 'released') { gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D $to }
-          else { gh run download 50949394214 -R "${{ github.repository }}" -n login-check-setup -D $to }
-          ./scripts/login-check/diag.ps1 -Setup (Get-ChildItem "$to\*.exe").FullName -AppArguments '${{ matrix.args }}'
+          gh run download 50949394214 -R "${{ github.repository }}" -n login-check-setup -D "$to\new"
+          gh release download v2.0.25 -R "${{ github.repository }}" -p '*-win-setup.exe' -D "$to\old"
+          ./scripts/check-windows-installer.ps1 -Setup (Get-ChildItem "$to\new\*.exe").FullName -PreviousSetup (Get-ChildItem "$to\old\*.exe").FullName
