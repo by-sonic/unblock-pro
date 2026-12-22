@@ -126,3 +126,13 @@ test('a clean run logs nothing', async () => {
 
   assert.deepEqual(entries, []);
 });
+
+test('a failed custom target says why, in the log and in the summary', async () => {
+  const logs = [];
+  const { failed } = await runServiceProbes({
+    targetUrl: 'https://example.org/', screen: async () => true, full: async () => false,
+    targetReason: () => 'имя не найдено', log: (entry) => logs.push(entry.message)
+  });
+  assert.deepEqual(failed, ['Выбранный сайт (имя не найдено)']);
+  assert.deepEqual(logs, ['Не прошли проверку: Выбранный сайт (имя не найдено)']);
+});

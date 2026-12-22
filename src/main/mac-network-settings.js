@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { isIP } = require('node:net');
+const { BlockList, isIP } = require('node:net');
+const tls = require('node:tls');
 const { lookup, Resolver } = require('node:dns/promises');
 
 const FALLBACK_DNS = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4'];
@@ -17,17 +18,54 @@ function resolverFor(server) {
   return resolver;
 }
 
+// Addresses that never belong to a public service. An ISP can point a blocked
+// name at one of them, or at its notice server.
+const PRIVATE_ADDRESSES = new BlockList();
+for (const [network, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.168.0.0', 16]]) PRIVATE_ADDRESSES.addSubnet(network, prefix);
+
+const FOREIGN_CERTIFICATE = new Set(['ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY']);
+
+// False only when the address provably belongs to somebody else: it presents a
+// certificate for another name. A reset or silence is what DPI does to the
+// right address, so neither says anything about DNS.
+function servesHost(address, host, { port = 443, timeoutMs = 1200, connect = tls.connect } = {}) {
+  return new Promise((resolve) => {
+    let socket;
+    const finish = (result) => { clearTimeout(timer); socket?.destroy(); resolve(result); };
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    try {
+      socket = connect({ host: address, port, servername: host });
+      socket.once('secureConnect', () => finish(true));
+      socket.on('error', (error) => finish(!FOREIGN_CERTIFICATE.has(error.code)));
+    } catch {
+      finish(true);
+    }
+  });
+}
+
 // An ISP may return NXDOMAIN on the way to a public resolver, even while
 // macOS resolves the same name successfully (#89). Only consider a change
-// after repeated negative system answers. A timeout isn't sufficient evidence.
-async function selectFallbackDns({ systemLookup = lookup, resolver = resolverFor, timeoutMs = 3500 } = {}) {
+// after repeated negative system answers, or an answer that is provably not the
+// site. A timeout isn't sufficient evidence.
+//
+// `hosts` are the names this connection needs: the services, or the user's own
+// site. That one may be private, so it may also have a private address.
+async function selectFallbackDns({ hosts = PROBE_HOSTS, systemLookup = lookup, resolver = resolverFor,
+  verify = servesHost, timeoutMs = 6000 } = {}) {
   let expired = false;
+  async function genuine(address, host) {
+    if (PROBE_HOSTS.includes(host) && isIP(address) === 4 && PRIVATE_ADDRESSES.check(address)) return false;
+    return verify(address, host);
+  }
+
   async function unavailable(host) {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (expired) return false;
       try {
-        await systemLookup(host);
-        return false;
+        const { address } = await systemLookup(host);
+        return !(await genuine(address, host));
       } catch (error) {
         if (error.code !== 'ENOTFOUND' && error.code !== 'ENODATA') return false;
       }
@@ -35,26 +73,30 @@ async function selectFallbackDns({ systemLookup = lookup, resolver = resolverFor
     return true;
   }
 
-  async function usable(server) {
+  async function usable(server, broken) {
     try {
       const client = resolver(server);
+      const answers = new Map();
       // Two rounds to catch intermittent negative replies. Require every
       // service, so fixing Discord doesn't break a working YouTube or vice versa.
       for (let attempt = 0; attempt < 2; attempt++) {
         if (expired) return false;
-        const replies = await Promise.all(PROBE_HOSTS.map((host) => client.resolve4(host)));
+        const replies = await Promise.all(hosts.map((host) => client.resolve4(host)));
         if (replies.some((addresses) => !addresses.length)) return false;
+        hosts.forEach((host, index) => answers.set(host, replies[index][0]));
       }
-      return true;
+      // The ISP may rewrite this server's answers in the same way.
+      return (await Promise.all(broken.map((host) => genuine(answers.get(host), host)))).every(Boolean);
     } catch {
       return false;
     }
   }
 
   async function check() {
-    const missing = await Promise.all(PROBE_HOSTS.map(unavailable));
+    const missing = await Promise.all(hosts.map(unavailable));
     if (expired || !missing.some(Boolean)) return null;
-    const valid = await Promise.all(FALLBACK_DNS.map(usable));
+    const broken = hosts.filter((_, index) => missing[index]);
+    const valid = await Promise.all(FALLBACK_DNS.map((server) => usable(server, broken)));
     return FALLBACK_DNS.filter((_, index) => valid[index]);
   }
 
@@ -295,4 +337,4 @@ function createMacNetworkSettings(snapshotPath, run = networkSetup) {
   };
 }
 
-module.exports = { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns };
+module.exports = { createMacNetworkSettings, listNetworkServices, networkSetup, selectFallbackDns, servesHost };
