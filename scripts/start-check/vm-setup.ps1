@@ -1,6 +1,6 @@
 # TEMPORARY, test branch only: never merge. Runs once inside a throwaway VM:
 # picks the account and UAC state for the scenario, installs the app, restarts,
-# and lets the probe run in that account's own desktop session after sign-in.
+# and lets verify.ps1 watch that account open the app after sign-in.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $oem = 'C:\OEM'
@@ -13,17 +13,25 @@ try {
   $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
   # The image is set up with UAC off, so every value is written explicitly.
   Set-ItemProperty $policy EnableLUA ([int]($scenario -ne 'uac-off')) -Type DWord
-  Set-ItemProperty $policy ConsentPromptBehaviorAdmin 5 -Type DWord
+  # Nobody is there to answer, so the split-token administrator is elevated
+  # without a question; the token he gets is the same.
+  Set-ItemProperty $policy ConsentPromptBehaviorAdmin 0 -Type DWord
   Set-ItemProperty $policy PromptOnSecureDesktop 1 -Type DWord
   New-Item -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' | Out-Null
   Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacyExperience 1 -Type DWord
   $user = 'Docker'
-  if ($scenario -eq 'administrator') {
-    $account = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
-    $user = $account.Name
+  if ($scenario -in 'administrator', 'standard') {
     $password = [Guid]::NewGuid().ToString('N') + 'aA1!'
-    $account | Set-LocalUser -Password (ConvertTo-SecureString $password -AsPlainText -Force)
-    $account | Enable-LocalUser
+    $secret = ConvertTo-SecureString $password -AsPlainText -Force
+    if ($scenario -eq 'administrator') {
+      $account = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
+      $account | Set-LocalUser -Password $secret
+      $account | Enable-LocalUser
+    } else {
+      $account = New-LocalUser -Name 'plain' -Password $secret
+      Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+    }
+    $user = $account.Name
     $logon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
     Set-ItemProperty $logon AutoAdminLogon '1'
     Set-ItemProperty $logon DefaultUserName $user
@@ -36,10 +44,9 @@ try {
   $process = Start-Process $setup.FullName '/S' -Wait -PassThru
   "$($setup.Name) exited with $($process.ExitCode)"
   if ($process.ExitCode -ne 0) { throw 'install failed' }
-  icacls.exe $work /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
-  $run = "Start-Sleep 20; & $oem\probe.ps1 -Out $work\result.json -Scenario $scenario *>&1 | Out-File -Encoding ascii -Width 1000 $work\log.txt; foreach (`$f in 'log.txt','result.json') { Invoke-WebRequest -UseBasicParsing -Method Put -InFile $work\`$f -Uri $collector/`$f }"
-  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run)))"
-  $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$user" -LogonType Interactive -RunLevel Highest
+  Set-Content "$work\user.txt" $user -NoNewline -Encoding ascii
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $oem\verify.ps1"
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   Register-ScheduledTask 'start-check' -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$user") -Action $action -Principal $principal -Force | Out-Null
   "ready: $scenario as $user"
 } catch { "FAILED: $_ $($_.ScriptStackTrace)" }

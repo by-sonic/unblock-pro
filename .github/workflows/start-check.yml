@@ -1,6 +1,5 @@
-# TEMPORARY, test branch only: never merge. Starts the released app under every
-# kind of administrator token: hosted runner, UAC off, built-in Administrator,
-# and an ordinary split-token administrator as the control.
+# TEMPORARY, test branch only: never merge. Builds the installer and opens the
+# installed app under every kind of token a Windows user can sign in with.
 name: Elevated start check
 
 on:
@@ -14,57 +13,106 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  runner:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - shell: powershell
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+      - run: npm ci
+      - run: npm test
+      - name: Bundle audited Flowseal runtime
+        shell: pwsh
         run: |
-          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D "$env:RUNNER_TEMP\setup"
-          $p = Start-Process (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName '/S' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
-          ./scripts/start-check/probe.ps1 -Out "$env:RUNNER_TEMP\result.json"
-          if (-not (Get-Content "$env:RUNNER_TEMP\result.json" -Raw | ConvertFrom-Json).done) { throw 'the probe did not finish' }
+          New-Item -ItemType Directory -Force 'bin\win32' | Out-Null
+          $bundle = node -e "const b=require('./src/main/flowseal-bundle'); console.log(JSON.stringify({version:b.FLOWSEAL_BUNDLE_VERSION,url:b.FLOWSEAL_BUNDLE_URL,sha256:b.FLOWSEAL_BUNDLE_SHA256}))" | ConvertFrom-Json
+          $archive = Join-Path $env:RUNNER_TEMP 'flowseal.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'flowseal'
+          Invoke-WebRequest -Uri $bundle.url -OutFile $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($hash -ne $bundle.sha256) { throw "Flowseal checksum mismatch: $hash" }
+          Expand-Archive -Path $archive -DestinationPath $extract
+          Copy-Item -Path "$extract\zapret-discord-youtube-$($bundle.version)\bin\*" -Destination 'bin\win32' -Recurse
+          Set-Content -Path 'bin\win32\flowseal-bundle-version.txt' -Value $bundle.version -NoNewline
+      - run: npm run build:win -- --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: start-check-setup
+          path: dist/*-win-setup.exe
+          retention-days: 3
+
+  installer:
+    needs: [build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: start-check-setup
+          path: new
+      - name: The released version must fail the start check
+        shell: pwsh
+        run: |
+          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D old
+          $message = ''
+          try { ./scripts/check-windows-installer.ps1 -Setup (Get-ChildItem old\*.exe).FullName } catch { $message = "$_" }
+          "2.0.35: $message"
+          if ($message -ne 'The installed app exited right after the start') { throw 'the check does not catch the bug' }
+      - name: The fixed version must pass it, installed over the released one
+        shell: pwsh
+        run: ./scripts/check-windows-installer.ps1 -Setup (Get-ChildItem new\*.exe).FullName -PreviousSetup (Get-ChildItem old\*.exe).FullName
 
   vm:
+    needs: [build]
     strategy:
       fail-fast: false
       matrix:
-        scenario: [uac-off, administrator, split-token]
+        scenario: [uac-off, administrator, split-token, standard]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       IMAGE: dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: start-check-setup
+          path: oem
       - name: Prepare the VM files
         run: |
           test -c /dev/kvm
           sudo rm -rf /usr/local/.ghcup /usr/local/lib/android /usr/local/share/boost \
             /usr/local/share/chromium /usr/local/share/powershell /usr/share/dotnet \
-            /usr/share/swift /opt/az /opt/ghc /opt/google /opt/microsoft /opt/pipx &
-          cleanup=$!
-          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D oem
+            /usr/share/swift /opt/az /opt/ghc /opt/google /opt/microsoft /opt/pipx
           host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
           printf 'http://%s:8099' "$host" > oem/collector.txt
           printf '%s' "${{ matrix.scenario }}" > oem/scenario.txt
-          for f in probe vm-setup; do sed 's/$/\r/' "scripts/start-check/$f.ps1" > "oem/$f.ps1"; done
+          for f in verify vm-setup; do sed 's/$/\r/' "scripts/start-check/$f.ps1" > "oem/$f.ps1"; done
           printf '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\OEM\\vm-setup.ps1\r\n' > oem/install.bat
           mkdir -p results storage
           nohup python3 scripts/start-check/collector.py "$PWD/results" "$host" > collector.log 2>&1 &
-          wait "$cleanup"
-          df -h /
-      - name: Install Windows, sign in, start the app
+      - name: Install Windows, sign in, open the app
         run: |
           docker run --detach --name windows --device /dev/kvm --device /dev/net/tun \
             --cap-add NET_ADMIN --stop-timeout 120 \
             --env VERSION=11l --env RAM_SIZE=8G --env CPU_CORES=4 --env DISK_SIZE=64G \
             --volume "$PWD/oem:/oem:ro" --volume "$PWD/storage:/storage" "$IMAGE"
-          for _ in $(seq 1 600); do
-            sleep 5
+          for _ in $(seq 1 1500); do
+            sleep 2
             if [ -f results/setup.txt ] && [ ! -f shown ]; then cat results/setup.txt; touch shown; fi
-            if [ -f results/result.json ]; then sleep 1; cat results/log.txt; grep -q '"done"' results/result.json; exit; fi
+            if [ -f results/shot.txt ]; then
+              shot=$(tr -cd 'a-z' < results/shot.txt); rm -f results/shot.txt
+              docker exec windows bash -c "echo 'screendump /storage/$shot.png -f png' | nc -q 1 -w 2 localhost 7100" > /dev/null || true
+              sudo cp "storage/$shot.png" results/ || true
+            fi
+            if [ -f results/result.json ]; then
+              sleep 1; cat results/result.json
+              node scripts/start-check/verdict.js results/result.json; exit
+            fi
             if [ -z "$(docker ps -q -f name=windows)" ]; then echo 'the VM stopped'; exit 1; fi
           done
           echo 'timed out'; exit 1

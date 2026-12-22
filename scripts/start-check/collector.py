@@ -4,7 +4,7 @@ import pathlib
 import sys
 
 target = pathlib.Path(sys.argv[1])
-NAMES = {'setup.txt', 'log.txt', 'result.json'}
+NAMES = {'setup.txt', 'shot.txt', 'result.json'}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
