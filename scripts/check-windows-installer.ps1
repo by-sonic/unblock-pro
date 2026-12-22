@@ -102,7 +102,7 @@ function Assert-AutostartTask([string]$when) {
 }
 
 # The runner signs in as the built-in Administrator, whose token UAC does not
-# split. Up to 2.0.36 Windows refused to create the sandboxed processes there
+# split. Up to 2.0.37 Windows refused to create the sandboxed processes there
 # and the app exited before its window appeared.
 function Assert-Starts {
   $app = Start-Process -FilePath $exe -PassThru
