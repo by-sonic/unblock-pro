@@ -1,0 +1,123 @@
+# TEMPORARY, test branch only: never merge. Builds the Windows installer and
+# checks autostart through real restarts and sign-ins in a throwaway Windows VM.
+name: Autostart sign-in check
+
+on:
+  push:
+    branches: [test/windows-autostart]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+      - run: npm ci
+      - name: UAC on this runner
+        shell: pwsh
+        run: (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+      - name: Run tests
+        run: npm test
+      - name: Bundle audited Flowseal runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force 'bin\win32' | Out-Null
+          $bundle = node -e "const b=require('./src/main/flowseal-bundle'); console.log(JSON.stringify({version:b.FLOWSEAL_BUNDLE_VERSION,url:b.FLOWSEAL_BUNDLE_URL,sha256:b.FLOWSEAL_BUNDLE_SHA256}))" | ConvertFrom-Json
+          $archive = Join-Path $env:RUNNER_TEMP 'flowseal.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'flowseal'
+          Invoke-WebRequest -Uri $bundle.url -OutFile $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($hash -ne $bundle.sha256) { throw "Flowseal checksum mismatch: $hash" }
+          Expand-Archive -Path $archive -DestinationPath $extract
+          Copy-Item -Path "$extract\zapret-discord-youtube-$($bundle.version)\bin\*" -Destination 'bin\win32' -Recurse
+          Set-Content -Path 'bin\win32\flowseal-bundle-version.txt' -Value $bundle.version -NoNewline
+      - name: Build Windows
+        run: npm run build:win -- --publish never
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: login-check-setup
+          path: dist/*-win-setup.exe
+          retention-days: 3
+      - name: Install, switch autostart, update and uninstall
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previous = Join-Path $env:RUNNER_TEMP 'previous-setup'
+          gh release download v2.0.25 -R "${{ github.repository }}" -p '*-win-setup.exe' -D $previous
+          $old = Get-ChildItem "$previous\*-win-setup.exe" | Select-Object -First 1
+          $new = Get-ChildItem 'dist\*-win-setup.exe' | Select-Object -First 1
+          ./scripts/check-windows-installer.ps1 -Setup $new.FullName -PreviousSetup $old.FullName
+
+  sign-in:
+    needs: [build]
+    # The VM run is worth having even if the installer check above fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      IMAGE: dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          test -c /dev/kvm
+          sudo rm -rf /usr/local/.ghcup /usr/local/lib/android /usr/local/share/boost \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/share/dotnet \
+            /usr/share/swift /opt/az /opt/ghc /opt/google /opt/microsoft /opt/pipx
+          docker system prune --all --force --volumes > /dev/null || true
+          df -h /
+      - uses: actions/download-artifact@v4
+        with:
+          name: login-check-setup
+          path: oem/new
+      - name: Prepare the VM files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D oem/old
+          host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          printf 'http://%s:8099' "$host" > oem/collector.txt
+          sed 's/$/\r/' scripts/login-check/driver.ps1 > oem/driver.ps1
+          printf '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\OEM\\driver.ps1 -Stage Bootstrap\r\n' > oem/install.bat
+          find oem -type f -exec ls -l {} +
+          mkdir -p results storage
+          nohup python3 scripts/login-check/collector.py "$PWD/results" "$host" > collector.log 2>&1 &
+      - name: Install Windows and go through the sign-ins
+        run: |
+          docker run --detach --name windows --device /dev/kvm --device /dev/net/tun \
+            --cap-add NET_ADMIN --stop-timeout 120 \
+            --env VERSION=11l --env RAM_SIZE=8G --env CPU_CORES=4 --env DISK_SIZE=64G \
+            --volume "$PWD/oem:/oem:ro" --volume "$PWD/storage:/storage" "$IMAGE"
+          shown=0
+          for _ in $(seq 1 780); do
+            sleep 10
+            if [ -f results/log.txt ]; then
+              total=$(wc -l < results/log.txt)
+              if [ "$total" -gt "$shown" ]; then tail -n +"$((shown + 1))" results/log.txt; shown=$total; fi
+            fi
+            if [ -f results/results.json ] && grep -qE '"(done|error)"' results/results.json; then exit 0; fi
+            if [ -z "$(docker ps -q -f name=windows)" ]; then echo 'the VM stopped'; exit 1; fi
+          done
+          echo 'timed out'; exit 1
+      - name: Verdict
+        if: always()
+        run: |
+          docker logs --tail 40 windows 2>&1 || true
+          cat collector.log || true
+          node scripts/login-check/verdict.js results/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: login-check-results
+          path: results/
+          retention-days: 14
