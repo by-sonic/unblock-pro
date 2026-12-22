@@ -1,0 +1,78 @@
+# TEMPORARY, test branch only: never merge. Starts the released app under every
+# kind of administrator token: hosted runner, UAC off, built-in Administrator,
+# and an ordinary split-token administrator as the control.
+name: Elevated start check
+
+on:
+  push:
+    branches: [test/windows-unsplit-token]
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  runner:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: |
+          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D "$env:RUNNER_TEMP\setup"
+          $p = Start-Process (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
+          ./scripts/start-check/probe.ps1 -Out "$env:RUNNER_TEMP\result.json"
+          if (-not (Get-Content "$env:RUNNER_TEMP\result.json" -Raw | ConvertFrom-Json).done) { throw 'the probe did not finish' }
+
+  vm:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [uac-off, administrator, split-token]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare the VM files
+        run: |
+          test -c /dev/kvm
+          sudo rm -rf /usr/local/.ghcup /usr/local/lib/android /usr/local/share/boost \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/share/dotnet \
+            /usr/share/swift /opt/az /opt/ghc /opt/google /opt/microsoft /opt/pipx &
+          cleanup=$!
+          gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D oem
+          host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          printf 'http://%s:8099' "$host" > oem/collector.txt
+          printf '%s' "${{ matrix.scenario }}" > oem/scenario.txt
+          for f in probe vm-setup; do sed 's/$/\r/' "scripts/start-check/$f.ps1" > "oem/$f.ps1"; done
+          printf '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\OEM\\vm-setup.ps1\r\n' > oem/install.bat
+          mkdir -p results storage
+          nohup python3 scripts/start-check/collector.py "$PWD/results" "$host" > collector.log 2>&1 &
+          wait "$cleanup"
+          df -h /
+      - name: Install Windows, sign in, start the app
+        run: |
+          docker run --detach --name windows --device /dev/kvm --device /dev/net/tun \
+            --cap-add NET_ADMIN --stop-timeout 120 \
+            --env VERSION=11l --env RAM_SIZE=8G --env CPU_CORES=4 --env DISK_SIZE=64G \
+            --volume "$PWD/oem:/oem:ro" --volume "$PWD/storage:/storage" "$IMAGE"
+          for _ in $(seq 1 600); do
+            sleep 5
+            if [ -f results/setup.txt ] && [ ! -f shown ]; then cat results/setup.txt; touch shown; fi
+            if [ -f results/result.json ]; then sleep 1; cat results/log.txt; grep -q '"done"' results/result.json; exit; fi
+            if [ -z "$(docker ps -q -f name=windows)" ]; then echo 'the VM stopped'; exit 1; fi
+          done
+          echo 'timed out'; exit 1
+      - if: failure()
+        run: docker logs --tail 40 windows 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-check-${{ matrix.scenario }}
+          path: results/
+          retention-days: 14
