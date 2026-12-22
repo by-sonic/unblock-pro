@@ -189,6 +189,11 @@ jobs:
           check 'https://discord.com/app'
           test "$code" = 200 && grep -q 'GLOBAL_ENV' /tmp/probe.bin
 
+      # The commands the app runs as root, on a throwaway machine: rules load and
+      # are reported, a crashed session is recovered, everything is taken back.
+      - name: Apply and undo the macOS system changes for real
+        run: node scripts/check-mac-system-changes.js
+
       - name: Build macOS
         uses: nick-fields/retry@v3
         with:
