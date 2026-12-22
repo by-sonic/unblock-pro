@@ -63,6 +63,30 @@ process.exit(result.ok ? 0 : 1);
   Write-Host 'Installed files are readable and the protected runtime check passes.'
 }
 
+# The runner signs in as the built-in Administrator, whose token UAC does not
+# split. Up to 2.0.35 Windows refused to create the sandboxed processes there
+# and the app exited before its window appeared.
+function Assert-Starts {
+  $app = Start-Process -FilePath $exe -PassThru
+  try {
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+      Start-Sleep -Seconds 1
+      if ($app.HasExited) { throw 'The installed app exited right after the start' }
+      $renderer = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" |
+        Where-Object { $_.CommandLine -match '--type=renderer' } | Select-Object -First 1
+    } until ($renderer -or (Get-Date) -gt $deadline)
+    if (-not $renderer) { throw 'The installed app has not created its window process' }
+    if ($renderer.CommandLine -match '--no-sandbox') { throw 'The window process runs without the Chromium sandbox' }
+    Start-Sleep -Seconds 5
+    if ($app.HasExited) { throw 'The installed app did not stay open' }
+  } finally {
+    Get-Process -Name 'UnblockPro' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  }
+  Write-Host 'The installed app starts and keeps its sandbox.'
+}
+
 if ($PreviousSetup) {
   Invoke-Setup $PreviousSetup
   $broken = @(Get-UnreadableFiles).Count
@@ -71,6 +95,7 @@ if ($PreviousSetup) {
 
 Invoke-Setup $Setup
 Assert-Installed
+Assert-Starts
 
 $uninstaller = Join-Path $dir 'Uninstall UnblockPro.exe'
 Write-Host "Uninstalling with $uninstaller"

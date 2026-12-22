@@ -115,7 +115,7 @@
           ]
         }
       ],
-      "requestedExecutionLevel": "requireAdministrator"
+      "requestedExecutionLevel": "highestAvailable"
     },
     "nsis": {
       "oneClick": true,
