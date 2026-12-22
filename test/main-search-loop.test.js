@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 const outcomes = require('../src/main/strategy-outcome');
 const lifecycle = require('../src/main/process-lifecycle');
+const { targetHost } = require('../src/main/custom-target');
 const { PATIENT_TIMEOUTS, PROBE_TIMEOUTS } = require('../src/main/connectivity-probes');
 
 // Runs the production strategy loop. Engine processes, probes and system
@@ -16,7 +17,7 @@ const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf
 const start = source.indexOf('async function runProxyStartAttempt()');
 const loop = source.slice(start, source.indexOf('\n}', start) + 2);
 
-function search({ strategies, answers, mediaProbe = { exhausted: () => false } }) {
+function search({ strategies, answers, mediaProbe = { exhausted: () => false }, ...overrides }) {
   const tried = [];
   const logs = [];
   const committed = [];
@@ -46,7 +47,8 @@ function search({ strategies, answers, mediaProbe = { exhausted: () => false } }
     },
     testProxyConnection: async () => answers(tried.at(-1), tried.filter((name) => name === tried.at(-1)).length),
     enableSystemProxy: () => true,
-    commitConnectedStrategy: (name, outcome) => committed.push({ name, outcome })
+    commitConnectedStrategy: (name, outcome) => committed.push({ name, outcome }),
+    targetHost, ...overrides
   });
   vm.runInContext(loop, context);
   return context.runProxyStartAttempt().then((result) => ({ result, tried, logs, committed, context }));
@@ -100,4 +102,24 @@ test('an unverified media server does not end the sweep while its address can st
   const unknown = { outcome: outcomes.buildOutcome({ youtube: true, discord: true }, 'unknown'), failed: [] };
   const { committed } = await search({ strategies: ['a', 'b'], answers: (name) => name === 'a' ? unknown : full });
   assert.equal(committed[0].name, 'b');
+});
+
+test('a custom target is checked against the system DNS before the sweep (#46)', async () => {
+  let checked;
+  let applied;
+  await search({
+    strategies: ['a'], answers: () => nothing, activeTargetUrl: 'https://site.example/page',
+    selectFallbackDns: async (options) => { checked = options.hosts; return ['1.1.1.1']; },
+    macNetworkSettings: { setDns: (_services, options) => { applied = options; return { applied: 1, changed: 1 }; } }
+  });
+  assert.deepEqual(Array.from(checked), ['site.example']);
+  assert.equal(applied.automaticOnly, true, 'manual DNS settings are still preserved');
+  assert.deepEqual(applied.servers, ['1.1.1.1']);
+});
+
+test('a failed sweep for a custom target explains that YouTube and Discord were not tried', async () => {
+  const target = await search({ strategies: ['a'], answers: () => nothing, activeTargetUrl: 'https://site.example/' });
+  assert.match(target.context.lastError, /только сайт из поля «Сайт для подбора»/);
+  const usual = await search({ strategies: ['a'], answers: () => nothing });
+  assert.doesNotMatch(usual.context.lastError, /Сайт для подбора/);
 });

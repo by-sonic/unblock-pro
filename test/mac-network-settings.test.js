@@ -3,7 +3,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
+const net = require('node:net');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
 const { createMacNetworkSettings, selectFallbackDns } = require('../src/main/mac-network-settings');
 
@@ -71,7 +73,7 @@ test('working system DNS, transient negatives and timeouts never trigger a publi
   ]) {
     let publicCalls = 0;
     const resolver = () => { publicCalls++; };
-    assert.equal(await selectFallbackDns({ systemLookup, resolver, timeoutMs: 40 }), null);
+    assert.equal(await selectFallbackDns({ systemLookup, resolver, verify: async () => true, timeoutMs: 40 }), null);
     assert.equal(publicCalls, 0);
   }
   assert.equal(attempts, 2);
@@ -92,8 +94,9 @@ test('a public resolver must answer every service twice, including when only Dis
       }
     };
   };
-  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver }), ['8.8.4.4']);
-  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver: () => ({ resolve4: noRecord }) }), []);
+  const verify = async () => true;
+  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver, verify }), ['8.8.4.4']);
+  assert.deepEqual(await selectFallbackDns({ systemLookup, resolver: () => ({ resolve4: noRecord }), verify }), []);
 });
 
 test('fallback DNS skips manual settings and restores the exact subset applied to DHCP services', (t) => {
@@ -236,4 +239,63 @@ test('switching network locations defers restoration until the original location
   state.services = { 'Wi-Fi': home };
   assert.deepEqual(open().restore(), { ok: true });
   assert.deepEqual(home.dns, ['9.9.9.9']);
+});
+
+const systemSays = (address) => async () => ({ address, family: 4 });
+const resolverSays = (address) => () => ({ resolve4: async () => [address] });
+// Stand-in for the TLS check: only 198.51.100.x belongs to the real site.
+const realSite = async (address) => !address.startsWith('203.0.113.');
+
+test('a custom target the system DNS cannot find gets a verified fallback (#46)', async () => {
+  // 2.0.34 skipped this check for custom targets: all 51 strategies failed in
+  // 185 ms each, although 1.1.1.1 had resolved the same site in 2.0.33.
+  const asked = [];
+  const result = await selectFallbackDns({
+    hosts: ['site.example'], systemLookup: noRecord, verify: realSite,
+    resolver: (server) => ({ resolve4: async (host) => {
+      asked.push(host);
+      return server === '1.1.1.1' ? ['198.51.100.7'] : noRecord();
+    } })
+  });
+  assert.deepEqual(result, ['1.1.1.1']);
+  assert.deepEqual([...new Set(asked)], ['site.example'], 'other services do not decide about this site');
+});
+
+test('a private custom target that public DNS does not know keeps the system DNS', async () => {
+  assert.deepEqual(await selectFallbackDns({ hosts: ['nas.corp.example'], systemLookup: noRecord,
+    resolver: () => ({ resolve4: noRecord }), verify: realSite }), []);
+  assert.equal(await selectFallbackDns({ hosts: ['nas.corp.example'], systemLookup: systemSays('10.0.0.5'),
+    resolver: () => assert.fail('a working private name is left alone'), verify: async () => true }), null);
+});
+
+test('an ISP stub address instead of an error is recognised as a broken DNS', async () => {
+  assert.deepEqual(await selectFallbackDns({ systemLookup: systemSays('203.0.113.9'),
+    resolver: resolverSays('198.51.100.7'), verify: realSite }), cleanDns);
+  // A private address can never be YouTube or Discord, whatever answers there.
+  for (const address of ['10.10.10.10', '127.0.0.1', '0.0.0.0', '192.168.1.1', '172.20.0.1', '169.254.1.1']) {
+    assert.deepEqual(await selectFallbackDns({ systemLookup: systemSays(address),
+      resolver: resolverSays('198.51.100.7'), verify: async () => true }), cleanDns, address);
+  }
+});
+
+test('a fallback that is rewritten to the same stub is not used', async () => {
+  assert.deepEqual(await selectFallbackDns({ systemLookup: systemSays('203.0.113.9'),
+    resolver: resolverSays('203.0.113.9'), verify: realSite }), []);
+});
+
+test('only a foreign certificate counts as a substitution, blocking of the right address does not', async (t) => {
+  const { servesHost } = require('../src/main/mac-network-settings');
+  // DPI drops or resets connections to the genuine address.
+  const reset = net.createServer((socket) => socket.once('data', () => socket.resetAndDestroy()));
+  const silent = net.createServer(() => {});
+  for (const server of [reset, silent]) {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    assert.equal(await servesHost('127.0.0.1', 'www.youtube.com', { port: server.address().port, timeoutMs: 200 }), true);
+  }
+  for (const code of ['ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT']) {
+    const connect = () => { const socket = new EventEmitter(); socket.destroy = () => {};
+      setImmediate(() => socket.emit('error', Object.assign(new Error(code), { code }))); return socket; };
+    assert.equal(await servesHost('198.51.100.7', 'www.youtube.com', { connect }), false, code);
+  }
 });
