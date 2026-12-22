@@ -64,6 +64,10 @@
       {
         "from": "scripts/uninstall-clean-hosts.ps1",
         "to": "uninstall-clean-hosts.ps1"
+      },
+      {
+        "from": "scripts/uninstall-remove-autostart.ps1",
+        "to": "uninstall-remove-autostart.ps1"
       }
     ],
     "mac": {
