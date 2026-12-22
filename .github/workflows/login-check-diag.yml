@@ -17,12 +17,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, explorer-env]
+        include:
+          - { build: released, args: '' }
+          - { build: released, args: '--no-sandbox' }
+          - { build: new, args: '--no-sandbox' }
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 50949394214 -R "${{ github.repository }}" -n login-check-setup -D "$env:RUNNER_TEMP\setup"
-          ./scripts/login-check/diag.ps1 -Setup (Get-ChildItem "$env:RUNNER_TEMP\setup\*.exe").FullName -Mode ${{ matrix.mode }}
+          $to = "$env:RUNNER_TEMP\setup"
+          if ('${{ matrix.build }}' -eq 'released') { gh release download v2.0.35 -R "${{ github.repository }}" -p '*-win-setup.exe' -D $to }
+          else { gh run download 50949394214 -R "${{ github.repository }}" -n login-check-setup -D $to }
+          ./scripts/login-check/diag.ps1 -Setup (Get-ChildItem "$to\*.exe").FullName -AppArguments '${{ matrix.args }}'
