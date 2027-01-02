@@ -19,10 +19,9 @@ const path = require('path');
 // run time) when upstream changes tpws/; the block below is rewritten by
 // scripts/update-upstream.js.
 // upstream-pin:start
-// 2026-09-18: upstream stopped forcing a 32 KiB resolver-thread stack on macOS
-// after reports of stack-size crashes. Keep the default OS stack size instead.
-// https://github.com/bol-van/zapret/commit/d437963452674faadfd45adcd62466272b5a2fcd
-const ZAPRET_MACOS_COMMIT = 'd437963452674faadfd45adcd62466272b5a2fcd';
+// 2026-12-06: codesign
+// https://github.com/bol-van/zapret/commit/5fa754d03113d290e6ce30dc9d0d08aa9d481612
+const ZAPRET_MACOS_COMMIT = '5fa754d03113d290e6ce30dc9d0d08aa9d481612';
 // upstream-pin:end
 
 // codeload serves the source zip for an exact commit. The archive expands to
